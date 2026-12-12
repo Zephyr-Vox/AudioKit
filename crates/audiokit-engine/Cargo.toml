@@ -1,0 +1,23 @@
+[package]
+name = "audiokit-engine"
+description = "High-level duplex voice, desktop loopback, and UI cue audio engine for client runtimes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["native"]
+native = ["audiokit-platform/native-cpal"]
+windows-process-loopback = ["native", "audiokit-platform/windows-process-loopback"]
+
+[dependencies]
+audiokit = { path = "../audiokit" }
+audiokit-codec-opus = { path = "../audiokit-codec-opus" }
+audiokit-processing-sonora = { path = "../audiokit-processing-sonora" }
+audiokit-platform = { path = "../audiokit-platform" }
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

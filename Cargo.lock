@@ -511,6 +511,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "audiokit-engine"
+version = "0.1.0"
+dependencies = [
+ "audiokit",
+ "audiokit-codec-opus",
+ "audiokit-platform",
+ "audiokit-processing-sonora",
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "audiokit-platform"
 version = "0.1.0"
 dependencies = [

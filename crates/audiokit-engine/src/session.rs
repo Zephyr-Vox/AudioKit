@@ -1,0 +1,761 @@
+//! Deterministic, single-worker duplex voice, desktop loopback, AEC reference, and cue session.
+
+use crate::config::{
+    EngineAudioSettings, EngineError, EngineTelemetry, InboundPacket, InputMode, OutboundPacket,
+    SoundCuePcm,
+};
+use crate::cue::CueMixer;
+use audiokit::activity::{ActivityConfig, ActivityDetector};
+use audiokit::backend::VoiceProcessor;
+use audiokit::channel::map_channels_into;
+use audiokit::graph::capture::{CaptureGraph, CaptureGraphConfig};
+use audiokit::graph::receive::{
+    JitterBufferConfig, PacketOutcome, ReceiveGraph, ReceiveGraphConfig,
+};
+use audiokit::graph::render::{RenderGraphConfig, RenderMetrics, SourceRegistration};
+use audiokit::mix::{MAX_SOURCE_VOLUME, MixConfig, SourceGainSmoother};
+use audiokit::resample::ResamplerConfig;
+use audiokit::stream_resample::ContinuousResampler;
+use audiokit::{
+    AudioError, AudioFormat, AudioResult, ChannelLayout, SourceId, SourceKey, StreamEpoch,
+    StreamId, StreamKind,
+};
+use audiokit_codec_opus::{OpusDecoder, OpusEncoder, OpusProfile};
+use audiokit_processing_sonora::SonoraProcessor;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
+
+const CODEC_SAMPLE_RATE_HZ: u32 = 48_000;
+const GATE_FADE_MS: u16 = 8;
+const GAIN_FADE_MS: u16 = 20;
+
+fn cue_source_key() -> SourceKey {
+    SourceKey {
+        source: SourceId::new(u64::MAX).expect("nonzero cue source id"),
+        stream: StreamId::new(u16::MAX).expect("nonzero cue stream id"),
+    }
+}
+
+const CUE_EPOCH: StreamEpoch = StreamEpoch(1);
+
+/// Describes which subsystems (if any) must be reopened or rebuilt after applying new settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettingsUpdateOutcome {
+    /// Selected input device changed and must be reopened by the worker.
+    pub reopen_input_device: bool,
+    /// Selected output device changed and must be reopened by the worker.
+    pub reopen_output_device: bool,
+    /// Microphone DSP or packet duration changed and `CaptureGraph` was rebuilt.
+    pub rebuilt_mic_capture: bool,
+    /// Desktop packet duration changed and desktop `CaptureGraph` was rebuilt.
+    pub rebuilt_desktop_capture: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RemoteGainState {
+    gain: f32,
+    locally_muted: bool,
+}
+
+impl Default for RemoteGainState {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            locally_muted: false,
+        }
+    }
+}
+
+/// Deterministic, single-worker duplex audio DSP owner.
+///
+/// Owns microphone capture + Sonora APM + Opus encoding, optional desktop loopback capture +
+/// stereo Opus encoding, multi-source Opus receive/jitter/mixing + master true-peak limiting,
+/// integrated UI sound cues (`StreamKind::Other`), and smooth anti-click gain/mute/VAD/PTT gating.
+pub struct VoiceSessionCore {
+    settings: EngineAudioSettings,
+    mic_input_format: AudioFormat,
+    playback_format: AudioFormat,
+    aec_reference_format: AudioFormat,
+
+    mic_capture: CaptureGraph,
+    mic_seq: u16,
+    mic_input_gain: SourceGainSmoother,
+    mic_gate_gain: SourceGainSmoother,
+    mic_vad: ActivityDetector,
+    mic_vad_dbfs: Option<f32>,
+    local_speaking: bool,
+    mic_scratch: Vec<f32>,
+
+    desktop_input_format: Option<AudioFormat>,
+    desktop_capture: Option<CaptureGraph>,
+    desktop_seq: u16,
+    desktop_input_gain: SourceGainSmoother,
+    desktop_scratch: Vec<f32>,
+
+    receive: ReceiveGraph,
+    remote_gains: BTreeMap<SourceKey, RemoteGainState>,
+    cue_mixer: CueMixer,
+    cue_scratch: Vec<f32>,
+    render_metrics: RenderMetrics,
+
+    ref_resampler: ContinuousResampler,
+    ref_mapped_scratch: Vec<f32>,
+    ref_resampled_scratch: Vec<f32>,
+    ref_fifo: VecDeque<f32>,
+    ref_quantum_scratch: Vec<f32>,
+
+    last_capture_cpu_us: u64,
+    last_render_cpu_us: u64,
+    active_remote_sources: Vec<SourceKey>,
+}
+
+impl VoiceSessionCore {
+    /// Creates a new duplex session for the negotiated native microphone and playback formats.
+    pub fn new(
+        mic_input_format: AudioFormat,
+        playback_format: AudioFormat,
+        settings: EngineAudioSettings,
+    ) -> Result<Self, EngineError> {
+        settings.validate()?;
+        let aec_reference_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Stereo)?;
+        let mic_capture = build_mic_capture(mic_input_format, aec_reference_format, &settings)?;
+        let mut receive = build_receive_graph(playback_format, &settings)?;
+        register_cue_source(&mut receive, playback_format)?;
+
+        let ref_mapped_fmt =
+            AudioFormat::new(playback_format.sample_rate_hz(), ChannelLayout::Stereo)?;
+        let ref_resampler = ContinuousResampler::new(
+            ref_mapped_fmt,
+            aec_reference_format,
+            10,
+            ResamplerConfig::default(),
+        )?;
+        let ref_quantum_samples = (CODEC_SAMPLE_RATE_HZ as usize / 100) * 2;
+        let mic_vad = build_vad_detector(settings.input_mode)?;
+
+        Ok(Self {
+            settings,
+            mic_input_format,
+            playback_format,
+            aec_reference_format,
+            mic_capture,
+            mic_seq: 0,
+            mic_input_gain: SourceGainSmoother::default(),
+            mic_gate_gain: SourceGainSmoother::default(),
+            mic_vad,
+            mic_vad_dbfs: None,
+            local_speaking: false,
+            mic_scratch: Vec::with_capacity(4800),
+            desktop_input_format: None,
+            desktop_capture: None,
+            desktop_seq: 0,
+            desktop_input_gain: SourceGainSmoother::default(),
+            desktop_scratch: Vec::with_capacity(9600),
+            receive,
+            remote_gains: BTreeMap::new(),
+            cue_mixer: CueMixer::new(playback_format),
+            cue_scratch: Vec::with_capacity(1920),
+            render_metrics: RenderMetrics::default(),
+            ref_resampler,
+            ref_mapped_scratch: Vec::with_capacity(4800),
+            ref_resampled_scratch: Vec::with_capacity(4800),
+            ref_fifo: VecDeque::with_capacity(ref_quantum_samples * 8),
+            ref_quantum_scratch: vec![0.0; ref_quantum_samples],
+            last_capture_cpu_us: 0,
+            last_render_cpu_us: 0,
+            active_remote_sources: Vec::with_capacity(32),
+        })
+    }
+
+    /// Returns the currently active engine settings.
+    pub fn settings(&self) -> &EngineAudioSettings {
+        &self.settings
+    }
+
+    /// Returns the native playback format rendered by this session.
+    pub const fn playback_format(&self) -> AudioFormat {
+        self.playback_format
+    }
+
+    /// Returns the native microphone capture format accepted by this session.
+    pub const fn mic_input_format(&self) -> AudioFormat {
+        self.mic_input_format
+    }
+
+    /// Returns whether desktop audio loopback encoding is currently attached.
+    pub fn is_desktop_capture_active(&self) -> bool {
+        self.desktop_capture.is_some()
+    }
+
+    /// Rebinds the microphone capture pipeline after reopening a new input hardware device.
+    pub fn set_mic_input_format(&mut self, format: AudioFormat) -> Result<(), EngineError> {
+        self.mic_capture = build_mic_capture(format, self.aec_reference_format, &self.settings)?;
+        self.mic_input_format = format;
+        self.mic_input_gain = SourceGainSmoother::default();
+        Ok(())
+    }
+
+    /// Rebinds the receive/render pipeline after reopening a new output hardware device.
+    pub fn set_playback_format(&mut self, format: AudioFormat) -> Result<(), EngineError> {
+        let mut receive = build_receive_graph(format, &self.settings)?;
+        register_cue_source(&mut receive, format)?;
+        let ref_mapped_fmt = AudioFormat::new(format.sample_rate_hz(), ChannelLayout::Stereo)?;
+        self.ref_resampler = ContinuousResampler::new(
+            ref_mapped_fmt,
+            self.aec_reference_format,
+            10,
+            ResamplerConfig::default(),
+        )?;
+        self.ref_fifo.clear();
+        self.receive = receive;
+        self.playback_format = format;
+        self.cue_mixer = CueMixer::new(format);
+        Ok(())
+    }
+
+    /// Attaches a local desktop audio loopback encoder for `input_format`.
+    pub fn start_desktop_capture(&mut self, input_format: AudioFormat) -> Result<(), EngineError> {
+        let graph = build_desktop_capture(input_format, &self.settings)?;
+        self.desktop_input_format = Some(input_format);
+        self.desktop_capture = Some(graph);
+        self.desktop_input_gain = SourceGainSmoother::default();
+        Ok(())
+    }
+
+    /// Stops and drains local desktop audio loopback capture, returning any final tail packets.
+    pub fn stop_desktop_capture(&mut self) -> Result<Vec<OutboundPacket>, EngineError> {
+        let Some(mut graph) = self.desktop_capture.take() else {
+            return Ok(Vec::new());
+        };
+        self.desktop_input_format = None;
+        let mut out = Vec::new();
+        for pkt in graph.finish()? {
+            let seq = self.desktop_seq;
+            self.desktop_seq = self.desktop_seq.wrapping_add(1);
+            out.push(OutboundPacket {
+                kind: StreamKind::Desktop,
+                sequence: seq,
+                duration: self.settings.opus_ptime,
+                sample_position: pkt.sample_position,
+                payload: pkt.payload,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Applies updated settings, hot-applying gains/mute/deafen/VAD/PTT/bitrate without glitches
+    /// and rebuilding only affected sub-graphs when DSP topology or ptime changes.
+    pub fn update_settings(
+        &mut self,
+        next: EngineAudioSettings,
+    ) -> Result<SettingsUpdateOutcome, EngineError> {
+        next.validate()?;
+        let prev = self.settings.clone();
+        let mut outcome = SettingsUpdateOutcome {
+            reopen_input_device: prev.input_device_id != next.input_device_id,
+            reopen_output_device: prev.output_device_id != next.output_device_id,
+            ..Default::default()
+        };
+
+        if prev.input_mode != next.input_mode {
+            self.mic_vad = build_vad_detector(next.input_mode)?;
+        }
+
+        let needs_mic_rebuild = prev.dsp != next.dsp
+            || prev.opus_ptime != next.opus_ptime
+            || prev.opus.in_band_fec != next.opus.in_band_fec
+            || prev.opus.expected_packet_loss_percent != next.opus.expected_packet_loss_percent
+            || prev.max_payload_bytes != next.max_payload_bytes;
+        let needs_desktop_rebuild = prev.opus_ptime != next.opus_ptime
+            || prev.opus.in_band_fec != next.opus.in_band_fec
+            || prev.opus.expected_packet_loss_percent != next.opus.expected_packet_loss_percent
+            || prev.max_payload_bytes != next.max_payload_bytes;
+
+        self.settings = next;
+
+        if needs_mic_rebuild {
+            self.mic_capture = build_mic_capture(
+                self.mic_input_format,
+                self.aec_reference_format,
+                &self.settings,
+            )?;
+            outcome.rebuilt_mic_capture = true;
+        } else if prev.opus.voice_bitrate_kbps != self.settings.opus.voice_bitrate_kbps {
+            let bps = u32::from(self.settings.opus.voice_bitrate_kbps) * 1_000;
+            let _ = self.mic_capture.set_target_bitrate_bps(bps);
+        }
+
+        if let Some(desktop_fmt) = self.desktop_input_format {
+            if needs_desktop_rebuild {
+                self.desktop_capture = Some(build_desktop_capture(desktop_fmt, &self.settings)?);
+                outcome.rebuilt_desktop_capture = true;
+            } else if prev.opus.desktop_bitrate_kbps != self.settings.opus.desktop_bitrate_kbps
+                && let Some(cap) = self.desktop_capture.as_mut()
+            {
+                let bps = u32::from(self.settings.opus.desktop_bitrate_kbps) * 1_000;
+                let _ = cap.set_target_bitrate_bps(bps);
+            }
+        }
+
+        if prev.output_gain != self.settings.output_gain
+            || prev.speaker_deafened != self.settings.speaker_deafened
+        {
+            self.sync_all_remote_gains();
+        }
+        Ok(outcome)
+    }
+
+    /// Updates Push-to-Talk active state cleanly without rebuilding any pipeline.
+    pub fn set_ptt_active(&mut self, active: bool) {
+        if let InputMode::PushToTalk { active: slot } = &mut self.settings.input_mode {
+            *slot = active;
+        }
+    }
+
+    /// Dynamically updates outbound Opus voice bitrate in bits/second without resetting codec state.
+    pub fn set_voice_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
+        self.mic_capture.set_target_bitrate_bps(bits_per_second)
+    }
+
+    /// Dynamically updates outbound Opus desktop bitrate in bits/second without resetting state.
+    pub fn set_desktop_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
+        let cap = self
+            .desktop_capture
+            .as_mut()
+            .ok_or_else(|| AudioError::Unsupported("desktop capture is not active".into()))?;
+        cap.set_target_bitrate_bps(bits_per_second)
+    }
+
+    /// Sets local playback gain (`0.0..=2.0`) and mute state for a remote participant stream.
+    pub fn set_remote_source_gain(
+        &mut self,
+        key: SourceKey,
+        gain: f32,
+        locally_muted: bool,
+    ) -> AudioResult<()> {
+        if !gain.is_finite() || !(0.0..=MAX_SOURCE_VOLUME).contains(&gain) {
+            return Err(AudioError::InvalidConfig(
+                "invalid remote source gain".into(),
+            ));
+        }
+        self.remote_gains.insert(
+            key,
+            RemoteGainState {
+                gain,
+                locally_muted,
+            },
+        );
+        let effective = self.effective_remote_gain(RemoteGainState {
+            gain,
+            locally_muted,
+        });
+        if self.receive.track_epoch(key).is_some() {
+            self.receive.set_gain(key, effective)?;
+        }
+        Ok(())
+    }
+
+    /// Removes a remote source immediately from playback and gain tables.
+    pub fn remove_remote_source(&mut self, key: SourceKey) {
+        self.remote_gains.remove(&key);
+        self.receive.remove_source(key);
+    }
+
+    /// Enqueues a decoded UI sound cue into the `StreamKind::Other` mix bus.
+    pub fn play_cue(&mut self, cue: &SoundCuePcm, gain: f32) -> AudioResult<()> {
+        self.cue_mixer.enqueue(cue, gain)
+    }
+
+    /// Processes one native microphone capture block through input gain, VAD/PTT/mute smooth gate,
+    /// Sonora APM, and Opus encoding, delivering encoded voice packets via `on_packet`.
+    pub fn process_mic_capture<F>(
+        &mut self,
+        native_pcm: &[f32],
+        mut on_packet: F,
+    ) -> Result<(), EngineError>
+    where
+        F: FnMut(OutboundPacket),
+    {
+        if native_pcm.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        self.mic_scratch.clear();
+        self.mic_scratch.extend_from_slice(native_pcm);
+
+        let channels = self.mic_input_format.channels();
+        let sample_rate = self.mic_input_format.sample_rate_hz();
+        self.mic_input_gain
+            .apply_interleaved(
+                &mut self.mic_scratch,
+                channels,
+                sample_rate,
+                self.settings.input_gain,
+                MixConfig {
+                    fade_ms: GAIN_FADE_MS,
+                },
+            )
+            .map_err(|e| AudioError::Processing(e.to_string()))?;
+
+        let vad_active = self
+            .mic_vad
+            .observe(&self.mic_scratch, channels, sample_rate)?;
+        let env_db = self.mic_vad.envelope_dbfs();
+        self.mic_vad_dbfs = env_db.is_finite().then_some(env_db as f32);
+
+        let gate_open = !self.settings.mic_muted
+            && match self.settings.input_mode {
+                InputMode::VoiceActivity { .. } => vad_active,
+                InputMode::PushToTalk { active } => active,
+                InputMode::AlwaysOn => true,
+            };
+        self.local_speaking = gate_open;
+
+        let target_gate = if gate_open { 1.0 } else { 0.0 };
+        let was_audible = self.mic_gate_gain.current_gain() > 0.0;
+        self.mic_gate_gain
+            .apply_interleaved(
+                &mut self.mic_scratch,
+                channels,
+                sample_rate,
+                target_gate,
+                MixConfig {
+                    fade_ms: GATE_FADE_MS,
+                },
+            )
+            .map_err(|e| AudioError::Processing(e.to_string()))?;
+        let still_audible = self.mic_gate_gain.current_gain() > 0.0;
+        let emit_packets = gate_open || was_audible || still_audible;
+
+        let ptime = self.settings.opus_ptime;
+        let seq = &mut self.mic_seq;
+        self.mic_capture
+            .push_native_with(&self.mic_scratch, |pkt| {
+                if emit_packets {
+                    let s = *seq;
+                    *seq = seq.wrapping_add(1);
+                    on_packet(OutboundPacket {
+                        kind: StreamKind::Voice,
+                        sequence: s,
+                        duration: ptime,
+                        sample_position: pkt.sample_position,
+                        payload: pkt.payload.to_vec(),
+                    });
+                }
+                Ok(())
+            })?;
+        self.last_capture_cpu_us = started.elapsed().as_micros() as u64;
+        Ok(())
+    }
+
+    /// Processes one native desktop loopback capture block through desktop gain and stereo Opus
+    /// encoding, delivering encoded desktop audio packets via `on_packet`.
+    pub fn process_desktop_capture<F>(
+        &mut self,
+        native_pcm: &[f32],
+        mut on_packet: F,
+    ) -> Result<(), EngineError>
+    where
+        F: FnMut(OutboundPacket),
+    {
+        if native_pcm.is_empty() {
+            return Ok(());
+        }
+        let (Some(input_fmt), Some(cap)) =
+            (self.desktop_input_format, self.desktop_capture.as_mut())
+        else {
+            return Ok(());
+        };
+        self.desktop_scratch.clear();
+        self.desktop_scratch.extend_from_slice(native_pcm);
+        self.desktop_input_gain
+            .apply_interleaved(
+                &mut self.desktop_scratch,
+                input_fmt.channels(),
+                input_fmt.sample_rate_hz(),
+                self.settings.desktop_capture_gain,
+                MixConfig {
+                    fade_ms: GAIN_FADE_MS,
+                },
+            )
+            .map_err(|e| AudioError::Processing(e.to_string()))?;
+
+        let ptime = self.settings.opus_ptime;
+        let seq = &mut self.desktop_seq;
+        cap.push_native_with(&self.desktop_scratch, |pkt| {
+            let s = *seq;
+            *seq = seq.wrapping_add(1);
+            on_packet(OutboundPacket {
+                kind: StreamKind::Desktop,
+                sequence: s,
+                duration: ptime,
+                sample_position: pkt.sample_position,
+                payload: pkt.payload.to_vec(),
+            });
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Feeds actual-presented native playback reference samples into AEC (`SonoraProcessor`).
+    pub fn feed_playback_reference(
+        &mut self,
+        native_ref_pcm: &[f32],
+        playback_queue_ms: u32,
+    ) -> Result<(), EngineError> {
+        if !self.settings.dsp.aec_enabled || native_ref_pcm.is_empty() {
+            return Ok(());
+        }
+        let mapped_fmt =
+            AudioFormat::new(self.playback_format.sample_rate_hz(), ChannelLayout::Stereo)?;
+        map_channels_into(
+            self.playback_format,
+            mapped_fmt,
+            native_ref_pcm,
+            &mut self.ref_mapped_scratch,
+        )?;
+        self.ref_resampled_scratch.clear();
+        self.ref_resampler
+            .push_into(&self.ref_mapped_scratch, &mut self.ref_resampled_scratch)?;
+        self.ref_fifo
+            .extend(self.ref_resampled_scratch.iter().copied());
+        let delay_ms = playback_queue_ms
+            .saturating_add(self.settings.aec_delay_offset_ms)
+            .min(500);
+        while self.ref_fifo.len() >= self.ref_quantum_scratch.len() {
+            for slot in &mut self.ref_quantum_scratch {
+                *slot = self.ref_fifo.pop_front().expect("complete ref quantum");
+            }
+            self.mic_capture
+                .analyze_render(&self.ref_quantum_scratch, delay_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Admits one inbound network Opus packet, lazily registering a decoder for new sources/epochs.
+    pub fn push_remote_packet(
+        &mut self,
+        packet: &InboundPacket,
+    ) -> Result<PacketOutcome, EngineError> {
+        if packet.source == cue_source_key() {
+            return Err(EngineError::InvalidConfig(
+                "packet source key collides with reserved UI cue key".into(),
+            ));
+        }
+        let needs_register = match self.receive.track_epoch(packet.source) {
+            None => true,
+            Some(current) => packet.epoch.0 > current.0,
+        };
+        if needs_register {
+            let layout = match packet.kind {
+                StreamKind::Voice => ChannelLayout::Mono,
+                StreamKind::Desktop | StreamKind::Other => ChannelLayout::Stereo,
+            };
+            let format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, layout)?;
+            let decoder = OpusDecoder::new(format, packet.duration)?;
+            self.receive.register(
+                SourceRegistration {
+                    key: packet.source,
+                    epoch: packet.epoch,
+                    format,
+                    kind: packet.kind,
+                },
+                Box::new(decoder),
+            )?;
+            let gain_state = *self.remote_gains.entry(packet.source).or_default();
+            let effective = self.effective_remote_gain(gain_state);
+            self.receive.set_gain(packet.source, effective)?;
+        }
+        Ok(self.receive.push_packet_bytes(
+            packet.source,
+            packet.epoch,
+            packet.sequence,
+            packet.duration,
+            packet.arrival_ns,
+            &packet.payload,
+        )?)
+    }
+
+    /// Renders one bounded playback block into `output`, mixing active remote streams and UI cues.
+    pub fn render_block(&mut self, output: &mut [f32], now_ns: u64) -> Result<(), EngineError> {
+        let started = Instant::now();
+        if self.cue_mixer.has_active_cues() {
+            if self.cue_scratch.len() != output.len() {
+                self.cue_scratch.resize(output.len(), 0.0);
+            }
+            if self
+                .cue_mixer
+                .render_into(&mut self.cue_scratch, self.settings.output_gain)
+            {
+                let _ = self
+                    .receive
+                    .push_local_pcm(cue_source_key(), CUE_EPOCH, &self.cue_scratch);
+            }
+        }
+        self.receive
+            .render_into_with_metrics(output, now_ns, &mut self.render_metrics)?;
+
+        let cue_key = cue_source_key();
+        self.active_remote_sources.clear();
+        for src in &self.render_metrics.sources {
+            if src.active && src.key != cue_key {
+                self.active_remote_sources.push(src.key);
+            }
+        }
+        self.last_render_cpu_us = started.elapsed().as_micros() as u64;
+        Ok(())
+    }
+
+    /// Captures a latest-only telemetry snapshot suitable for UI speaking rings and diagnostics.
+    pub fn telemetry(&self) -> EngineTelemetry {
+        EngineTelemetry {
+            local_speaking: self.local_speaking,
+            local_input_dbfs: self.mic_vad_dbfs,
+            active_remote_sources: self.active_remote_sources.clone(),
+            capture_cpu_us: self.last_capture_cpu_us,
+            render_cpu_us: self.last_render_cpu_us,
+            receive_stats: self.receive.statistics(),
+            capture_stats: self.mic_capture.statistics(),
+            aec_stats: self.mic_capture.processor_statistics().unwrap_or_default(),
+            capture_port: None,
+            playback_port: None,
+            desktop_port: None,
+            desktop_capture_active: self.desktop_capture.is_some(),
+            last_error: None,
+        }
+    }
+
+    fn effective_remote_gain(&self, state: RemoteGainState) -> f32 {
+        if self.settings.speaker_deafened || state.locally_muted {
+            0.0
+        } else {
+            (state.gain * self.settings.output_gain).clamp(0.0, MAX_SOURCE_VOLUME)
+        }
+    }
+
+    fn sync_all_remote_gains(&mut self) {
+        let keys: Vec<(SourceKey, RemoteGainState)> =
+            self.remote_gains.iter().map(|(&k, &v)| (k, v)).collect();
+        for (key, state) in keys {
+            if self.receive.track_epoch(key).is_some() {
+                let effective = self.effective_remote_gain(state);
+                let _ = self.receive.set_gain(key, effective);
+            }
+        }
+        // Also update registered tracks that still use default gain (not explicitly in `remote_gains`).
+        for src in &self.render_metrics.sources {
+            if src.key != cue_source_key()
+                && !self.remote_gains.contains_key(&src.key)
+                && self.receive.track_epoch(src.key).is_some()
+            {
+                let effective = self.effective_remote_gain(RemoteGainState::default());
+                let _ = self.receive.set_gain(src.key, effective);
+            }
+        }
+    }
+}
+
+fn build_vad_detector(mode: InputMode) -> Result<ActivityDetector, EngineError> {
+    let config = match mode {
+        InputMode::VoiceActivity {
+            enter_dbfs,
+            exit_dbfs,
+            hangover_ms,
+        } => ActivityConfig {
+            enter_dbfs,
+            exit_dbfs,
+            hangover_ms,
+            ..ActivityConfig::default()
+        },
+        InputMode::PushToTalk { .. } | InputMode::AlwaysOn => ActivityConfig::default(),
+    };
+    Ok(ActivityDetector::new(config)?)
+}
+
+fn build_mic_capture(
+    input_format: AudioFormat,
+    aec_reference_format: AudioFormat,
+    settings: &EngineAudioSettings,
+) -> Result<CaptureGraph, EngineError> {
+    let codec_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Mono)?;
+    let encoder = OpusEncoder::new(
+        codec_format,
+        settings.opus_ptime,
+        OpusProfile::Voice,
+        settings.opus,
+        settings.max_payload_bytes,
+    )?;
+    let processor: Option<Box<dyn VoiceProcessor>> = if settings.dsp.is_bypass() {
+        None
+    } else {
+        Some(Box::new(SonoraProcessor::new(
+            codec_format,
+            aec_reference_format,
+            settings.dsp.aec_enabled,
+            settings.dsp.to_sonora_options(),
+        )?))
+    };
+    Ok(CaptureGraph::new(
+        CaptureGraphConfig {
+            input_format,
+            kind: StreamKind::Voice,
+            resampler: ResamplerConfig::default(),
+            max_ingress_ms: 100,
+            max_payload_bytes: settings.max_payload_bytes,
+        },
+        Box::new(encoder),
+        processor,
+    )?)
+}
+
+fn build_desktop_capture(
+    input_format: AudioFormat,
+    settings: &EngineAudioSettings,
+) -> Result<CaptureGraph, EngineError> {
+    let codec_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Stereo)?;
+    let encoder = OpusEncoder::new(
+        codec_format,
+        settings.opus_ptime,
+        OpusProfile::Desktop,
+        settings.opus,
+        settings.max_payload_bytes,
+    )?;
+    Ok(CaptureGraph::new(
+        CaptureGraphConfig {
+            input_format,
+            kind: StreamKind::Desktop,
+            resampler: ResamplerConfig::default(),
+            max_ingress_ms: 100,
+            max_payload_bytes: settings.max_payload_bytes,
+        },
+        Box::new(encoder),
+        None,
+    )?)
+}
+
+fn build_receive_graph(
+    playback_format: AudioFormat,
+    settings: &EngineAudioSettings,
+) -> Result<ReceiveGraph, EngineError> {
+    Ok(ReceiveGraph::new(ReceiveGraphConfig {
+        render: RenderGraphConfig {
+            format: playback_format,
+            ..RenderGraphConfig::default()
+        },
+        jitter: JitterBufferConfig {
+            target_ms: settings.jitter_target_ms,
+            in_band_fec: settings.opus.in_band_fec,
+        },
+        max_payload_bytes: settings.max_payload_bytes,
+        ..ReceiveGraphConfig::default()
+    })?)
+}
+
+fn register_cue_source(receive: &mut ReceiveGraph, format: AudioFormat) -> AudioResult<()> {
+    receive.register_local_pcm_source(SourceRegistration {
+        key: cue_source_key(),
+        epoch: CUE_EPOCH,
+        format,
+        kind: StreamKind::Other,
+    })
+}
