@@ -220,9 +220,11 @@ pub fn run_hardware_loopback(config: &HardwareLoopbackConfig) -> QaResult<Hardwa
         let play_ch = usize::from(play_fmt.channels());
         let cap_ch = usize::from(cap_fmt.channels());
         let active_play_frames = play_sr as usize * config.duration_secs as usize;
-        // Append 160 ms of explicit trailing silence so acoustic/endpoint propagation finishes
-        // cleanly without starving PlaybackEgress into artificial underruns.
-        let tail_silence_frames = (play_sr as usize * 160) / 1000;
+        // Append 200 ms of explicit trailing silence (160 ms played + 40 ms safety cushion) so
+        // acoustic/endpoint propagation finishes cleanly and we stop playback while the ring still
+        // holds silence headroom, preventing a partial-callback underrun on the final WASAPI tick.
+        let tail_silence_frames = (play_sr as usize * 200) / 1000;
+        let stop_cushion_frames = (play_sr as usize / 25).max(1);
         let total_play_frames = active_play_frames + tail_silence_frames;
 
         // First 1.2s is a latency chirp probe; remaining active duration is a smooth multi-tone.
@@ -280,16 +282,20 @@ pub fn run_hardware_loopback(config: &HardwareLoopbackConfig) -> QaResult<Hardwa
                     ref_frames_received += 1;
                 }
             }
-            if write_cursor_frames >= total_play_frames && playback.queued_frames() == 0 {
+            if write_cursor_frames >= total_play_frames
+                && playback.queued_frames() <= stop_cushion_frames
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        let cap_snap = capture.telemetry().snapshot();
-        let play_snap = playback.telemetry().snapshot();
+        // Stop playback first while the trailing silence cushion is still queued so the final
+        // OS callback cannot starve past zero, then stop capture and snapshot telemetry.
         playback.stop()?;
         capture.stop()?;
+        let cap_snap = capture.telemetry().snapshot();
+        let play_snap = playback.telemetry().snapshot();
 
         let captured_signal = analyze_signal(
             &captured_pcm,
@@ -557,7 +563,7 @@ pub fn run_process_loopback_probe(
             let mut fade_tail = vec![0.0_f32; fade_frames * 2];
             let last_l = raw_pcm[raw_pcm.len() - 2];
             let last_r = raw_pcm[raw_pcm.len() - 1];
-            for (i, frame) in fade_tail.chunks_exact_mut(2).enumerate() {
+            for (i, frame) in fade_tail.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let t = (i + 1) as f32 / fade_frames as f32;
                 let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
                 frame[0] = last_l * w;
