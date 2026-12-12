@@ -1,0 +1,28 @@
+[package]
+name = "audiokit-qa"
+description = "Automated audio quality oracles, hot-path resource profiler, fault localizer, and hardware self-check suite for AudioKit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["native-cpal"]
+native-cpal = ["audiokit-platform/native-cpal"]
+windows-process-loopback = ["native-cpal", "audiokit-platform/windows-process-loopback"]
+
+[dependencies]
+audiokit = { path = "../audiokit" }
+audiokit-codec-opus = { path = "../audiokit-codec-opus" }
+audiokit-platform = { path = "../audiokit-platform" }
+audiokit-processing-sonora = { path = "../audiokit-processing-sonora" }
+hound.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+audiokit-platform = { path = "../audiokit-platform", features = ["native-cpal", "windows-process-loopback"] }
+
+[lints]
+workspace = true

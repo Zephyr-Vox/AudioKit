@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/audiokit", "crates/audiokit-processing-sonora", "crates/audiokit-codec-opus", "crates/audiokit-platform", "crates/audiokit-testkit", "crates/audiokit-test"]
+members = ["crates/audiokit", "crates/audiokit-processing-sonora", "crates/audiokit-codec-opus", "crates/audiokit-platform", "crates/audiokit-testkit", "crates/audiokit-test", "crates/audiokit-qa"]
 resolver = "3"
 
 [workspace.package]
