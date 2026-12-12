@@ -187,6 +187,11 @@ fn run_worker(
     let mut pending_offset = 0_usize;
     let mut ref_read_buf = vec![0.0_f32; block_samples(playback.port.format(), 20)];
 
+    // Flush any startup silence queued in the reference ring before entering the live loop.
+    if let Some(ref_reader) = playback.reference.as_mut() {
+        while ref_reader.pop().is_some() {}
+    }
+
     let mut last_telemetry_publish = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
@@ -240,6 +245,9 @@ fn run_worker(
                                         .resize(block_samples(playback.port.format(), 20), 0.0);
                                     pending_render.clear();
                                     pending_offset = 0;
+                                    if let Some(ref_reader) = playback.reference.as_mut() {
+                                        while ref_reader.pop().is_some() {}
+                                    }
                                     if let Err(err) =
                                         session.set_playback_format(playback.port.format())
                                     {

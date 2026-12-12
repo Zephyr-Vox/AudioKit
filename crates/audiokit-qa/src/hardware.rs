@@ -43,7 +43,13 @@ pub fn platform_capabilities() -> PlatformCapabilities {
         arch: std::env::consts::ARCH.into(),
         native_cpal: cfg!(feature = "native-cpal"),
         endpoint_loopback: cfg!(all(windows, feature = "native-cpal")),
-        process_loopback: cfg!(all(windows, feature = "windows-process-loopback")),
+        process_loopback: cfg!(all(
+            windows,
+            any(
+                feature = "native-cpal",
+                feature = "windows-process-loopback"
+            )
+        )),
     }
 }
 
@@ -177,12 +183,6 @@ pub fn run_hardware_loopback(config: &HardwareLoopbackConfig) -> QaResult<Hardwa
         use audiokit_platform::cpal::{CpalCapture, CpalPlayback, DeviceDirection};
         use std::time::{Duration, Instant};
 
-        let preferred_play = AudioFormat::new(48_000, ChannelLayout::Stereo)?;
-        let mut playback =
-            CpalPlayback::open(config.output_device_id.as_deref(), preferred_play, 120, 30)?;
-        let play_fmt = playback.format();
-        let mut ref_reader = playback.take_reference();
-
         let (cap_dir, cap_id, mode) = if config.endpoint_loopback {
             (
                 DeviceDirection::Output,
@@ -196,44 +196,63 @@ pub fn run_hardware_loopback(config: &HardwareLoopbackConfig) -> QaResult<Hardwa
                 "duplex_mic_speaker".to_owned(),
             )
         };
+        let preferred_play = AudioFormat::new(48_000, ChannelLayout::Stereo)?;
         let preferred_cap = AudioFormat::new(
-            play_fmt.sample_rate_hz(),
+            preferred_play.sample_rate_hz(),
             if config.endpoint_loopback {
                 ChannelLayout::Stereo
             } else {
                 ChannelLayout::Mono
             },
         )?;
+        // Open capture FIRST (USB microphones on Windows can take ~500 ms to activate) so playback
+        // startup silence cannot overflow the playback reference ring before the pull loop starts.
         let mut capture =
-            CpalCapture::open(cap_id, cap_dir, preferred_cap, 120, ClockDomain::new(1)?)?;
+            CpalCapture::open(cap_id, cap_dir, preferred_cap, 250, ClockDomain::new(1)?)?;
         let cap_fmt = capture.native_format();
+
+        let mut playback =
+            CpalPlayback::open(config.output_device_id.as_deref(), preferred_play, 250, 30)?;
+        let play_fmt = playback.format();
+        let mut ref_reader = playback.take_reference();
 
         let play_sr = play_fmt.sample_rate_hz();
         let play_ch = usize::from(play_fmt.channels());
         let cap_ch = usize::from(cap_fmt.channels());
-        let total_play_frames = play_sr as usize * config.duration_secs as usize;
+        let active_play_frames = play_sr as usize * config.duration_secs as usize;
+        // Append 160 ms of explicit trailing silence so acoustic/endpoint propagation finishes
+        // cleanly without starving PlaybackEgress into artificial underruns.
+        let tail_silence_frames = (play_sr as usize * 160) / 1000;
+        let total_play_frames = active_play_frames + tail_silence_frames;
 
-        // First 1.2s is a latency chirp probe; remaining duration is a smooth multi-tone.
-        let probe_frames = (play_sr as usize * 12 / 10).min(total_play_frames);
+        // First 1.2s is a latency chirp probe; remaining active duration is a smooth multi-tone.
+        let probe_frames = (play_sr as usize * 12 / 10).min(active_play_frames);
         let mut stimulus = latency_probe_signal(play_sr, play_ch, probe_frames, false);
-        if total_play_frames > probe_frames {
+        if active_play_frames > probe_frames {
             let tail = multi_tone(
                 play_sr,
                 play_ch,
-                total_play_frames - probe_frames,
+                active_play_frames - probe_frames,
                 &[(440.0, 0.20), (1_320.0, 0.14)],
             );
             stimulus.extend_from_slice(&tail);
         }
+        stimulus.extend(std::iter::repeat_n(0.0_f32, tail_silence_frames * play_ch));
+
+        // Drain any pre-loop startup silence frames queued while the second device opened.
+        while capture.read_device_frame().is_some() {}
+        if let Some(ref mut reader) = ref_reader {
+            while reader.pop().is_some() {}
+        }
 
         let mut captured_pcm = Vec::with_capacity(
-            cap_fmt.sample_rate_hz() as usize * config.duration_secs as usize * cap_ch,
+            cap_fmt.sample_rate_hz() as usize * (config.duration_secs as usize + 1) * cap_ch,
         );
         let mut ref_pcm = Vec::with_capacity(total_play_frames * play_ch);
         let mut ref_frames_received = 0_u64;
         let mut write_cursor_frames = 0_usize;
         let deadline =
-            Instant::now() + Duration::from_secs(config.duration_secs) + Duration::from_millis(400);
+            Instant::now() + Duration::from_secs(config.duration_secs) + Duration::from_millis(800);
 
         while Instant::now() < deadline {
             // Keep playback ring topped up with 20 ms chunks without blocking.
@@ -262,11 +281,6 @@ pub fn run_hardware_loopback(config: &HardwareLoopbackConfig) -> QaResult<Hardwa
                 }
             }
             if write_cursor_frames >= total_play_frames && playback.queued_frames() == 0 {
-                // Allow a brief tail for acoustic/endpoint propagation.
-                std::thread::sleep(Duration::from_millis(120));
-                while let Some(frame) = capture.read_device_frame() {
-                    captured_pcm.extend_from_slice(&frame.samples[..cap_ch]);
-                }
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -274,8 +288,8 @@ pub fn run_hardware_loopback(config: &HardwareLoopbackConfig) -> QaResult<Hardwa
 
         let cap_snap = capture.telemetry().snapshot();
         let play_snap = playback.telemetry().snapshot();
-        capture.stop()?;
         playback.stop()?;
+        capture.stop()?;
 
         let captured_signal = analyze_signal(
             &captured_pcm,
@@ -419,7 +433,10 @@ pub fn run_process_loopback_probe(
         ));
     }
 
-    #[cfg(not(all(windows, feature = "windows-process-loopback")))]
+    #[cfg(not(all(
+        windows,
+        any(feature = "native-cpal", feature = "windows-process-loopback")
+    )))]
     {
         let _ = config;
         Err(QaError::Unsupported(
@@ -427,7 +444,10 @@ pub fn run_process_loopback_probe(
         ))
     }
 
-    #[cfg(all(windows, feature = "windows-process-loopback"))]
+    #[cfg(all(
+        windows,
+        any(feature = "native-cpal", feature = "windows-process-loopback")
+    ))]
     {
         use audiokit::graph::capture::{CaptureGraph, CaptureGraphConfig};
         use audiokit::graph::receive::{EncodedPacket, ReceiveGraph, ReceiveGraphConfig};
@@ -529,6 +549,32 @@ pub fn run_process_loopback_probe(
         let failure = proc_cap.take_failure();
         let port_snap = proc_cap.telemetry().snapshot();
         proc_cap.stop()?;
+
+        // Apply a short 5 ms fade-out tail from the final captured sample so stopping mid-waveform
+        // at the probe deadline does not synthesize a hard cutoff step before `capture_graph.finish()`.
+        if raw_pcm.len() >= 2 {
+            let fade_frames = 240_usize;
+            let mut fade_tail = vec![0.0_f32; fade_frames * 2];
+            let last_l = raw_pcm[raw_pcm.len() - 2];
+            let last_r = raw_pcm[raw_pcm.len() - 1];
+            for (i, frame) in fade_tail.chunks_exact_mut(2).enumerate() {
+                let t = (i + 1) as f32 / fade_frames as f32;
+                let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                frame[0] = last_l * w;
+                frame[1] = last_r * w;
+            }
+            for pkt in capture_graph.push_native(&fade_tail)? {
+                receive.push_packet(EncodedPacket {
+                    source: key,
+                    epoch,
+                    sequence: seq,
+                    duration: ptime,
+                    arrival_ns: now_ns,
+                    payload: pkt.payload,
+                })?;
+                seq = seq.wrapping_add(1);
+            }
+        }
 
         for pkt in capture_graph.finish()? {
             receive.push_packet(EncodedPacket {

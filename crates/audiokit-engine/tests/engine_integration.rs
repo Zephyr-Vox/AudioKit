@@ -6,9 +6,8 @@ use audiokit::{
 };
 use audiokit_engine::cue::cue_from_vec;
 use audiokit_engine::{
-    AudioEngine, AudioHost, DesktopCaptureTarget, EngineAudioSettings, EngineCommand,
-    InboundPacket, InputMode, NativeAudioHost, VirtualAudioHost, VoiceDspSettings,
-    VoiceSessionCore,
+    AudioEngine, AudioHost, EngineAudioSettings, EngineCommand, InboundPacket, InputMode,
+    NativeAudioHost, VirtualAudioHost, VoiceDspSettings, VoiceSessionCore,
 };
 use audiokit_platform::ports::CaptureFlags;
 use audiokit_processing_sonora::NoiseSuppressionMode;
@@ -323,7 +322,7 @@ fn native_audio_host_reports_platform_desktop_capabilities_cleanly() {
         assert!(!caps.process_loopback);
         let err = host
             .open_desktop_capture(
-                DesktopCaptureTarget::ProcessTree {
+                audiokit_engine::DesktopCaptureTarget::ProcessTree {
                     process_id: 1234,
                     include_tree: true,
                 },
@@ -338,4 +337,47 @@ fn native_audio_host_reports_platform_desktop_capabilities_cleanly() {
             audiokit_engine::AudioHostError::UnsupportedPlatform(_)
         ));
     }
+}
+
+#[test]
+fn desktop_capture_smoothly_fades_in_after_initial_virtual_loopback_silence() {
+    let mut session =
+        VoiceSessionCore::new(mono_48k(), stereo_48k(), EngineAudioSettings::default()).unwrap();
+    session.start_desktop_capture(stereo_48k()).unwrap();
+
+    // Simulate 40 ms of Windows 11 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK ±1 LSB startup silence,
+    // followed by an abrupt mid-waveform step to +0.5 amplitude.
+    let quiet = vec![1.0_f32 / 32_768.0; 480 * 2];
+    for _ in 0..4 {
+        session.process_desktop_capture(&quiet, |_| {}).unwrap();
+    }
+    let step_block = vec![0.5_f32; 480 * 2];
+    let mut packets = Vec::new();
+    for _ in 0..6 {
+        session
+            .process_desktop_capture(&step_block, |p| packets.push(p))
+            .unwrap();
+    }
+    assert!(packets.len() >= 2);
+    // Decode the first packet containing the onset and verify the step was ramped smoothly
+    // rather than jumping straight from 0.0 to 0.5 in one sample.
+    let mut decoder =
+        audiokit_codec_opus::OpusDecoder::new(stereo_48k(), PacketDuration::Ms20).unwrap();
+    let mut decoded = vec![0.0_f32; 960 * 2];
+    let mut pcm = Vec::new();
+    for pkt in &packets {
+        use audiokit::backend::{AudioDecoder, DecodeRequest};
+        decoder
+            .decode_into(DecodeRequest::Packet(&pkt.payload), &mut decoded)
+            .unwrap();
+        pcm.extend_from_slice(&decoded);
+    }
+    let mut max_step = 0.0_f32;
+    for pair in pcm.as_chunks::<2>().0.windows(2) {
+        max_step = max_step.max((pair[1][0] - pair[0][0]).abs());
+    }
+    assert!(
+        max_step < 0.08,
+        "desktop loopback attach step was not faded in smoothly: max_step={max_step}"
+    );
 }

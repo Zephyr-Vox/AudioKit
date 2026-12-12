@@ -90,6 +90,7 @@ pub struct VoiceSessionCore {
     desktop_capture: Option<CaptureGraph>,
     desktop_seq: u16,
     desktop_input_gain: SourceGainSmoother,
+    desktop_audio_detected: bool,
     desktop_scratch: Vec<f32>,
 
     receive: ReceiveGraph,
@@ -150,6 +151,7 @@ impl VoiceSessionCore {
             desktop_capture: None,
             desktop_seq: 0,
             desktop_input_gain: SourceGainSmoother::default(),
+            desktop_audio_detected: false,
             desktop_scratch: Vec::with_capacity(9600),
             receive,
             remote_gains: BTreeMap::new(),
@@ -219,6 +221,7 @@ impl VoiceSessionCore {
         self.desktop_input_format = Some(input_format);
         self.desktop_capture = Some(graph);
         self.desktop_input_gain = SourceGainSmoother::default();
+        self.desktop_audio_detected = false;
         Ok(())
     }
 
@@ -228,6 +231,7 @@ impl VoiceSessionCore {
             return Ok(Vec::new());
         };
         self.desktop_input_format = None;
+        self.desktop_audio_detected = false;
         let mut out = Vec::new();
         for pkt in graph.finish()? {
             let seq = self.desktop_seq;
@@ -468,12 +472,23 @@ impl VoiceSessionCore {
         };
         self.desktop_scratch.clear();
         self.desktop_scratch.extend_from_slice(native_pcm);
+        // Hold desktop capture gain at 0 until the first non-silent audio arrives (> -60 dBFS,
+        // above Windows 11 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK's ~31 ms ±1 LSB attach silence)
+        // so the initial session-attach step fades in smoothly over 20 ms without clicking.
+        if !self.desktop_audio_detected && self.desktop_scratch.iter().any(|s| s.abs() > 1.0e-3) {
+            self.desktop_audio_detected = true;
+        }
+        let target_gain = if self.desktop_audio_detected {
+            self.settings.desktop_capture_gain
+        } else {
+            0.0
+        };
         self.desktop_input_gain
             .apply_interleaved(
                 &mut self.desktop_scratch,
                 input_fmt.channels(),
                 input_fmt.sample_rate_hz(),
-                self.settings.desktop_capture_gain,
+                target_gain,
                 MixConfig {
                     fade_ms: GAIN_FADE_MS,
                 },

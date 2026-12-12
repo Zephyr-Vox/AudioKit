@@ -704,10 +704,10 @@ fn capture_packets(
                 let mut converted = [0.0; 32];
                 if let Some(bytes) = raw_bytes {
                     let frame_offset = index * channels * 2;
-                    for channel in 0..channels {
+                    for (channel, slot) in converted.iter_mut().enumerate().take(channels) {
                         let off = frame_offset + channel * 2;
                         let sample = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
-                        converted[channel] = f32::from(sample) / 32768.0;
+                        *slot = f32::from(sample) / 32768.0;
                     }
                 }
                 let stamp = if native_flags.timestamp_error {
