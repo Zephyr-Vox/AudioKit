@@ -1,11 +1,15 @@
 //! Windows process-tree loopback. COM objects and GetBuffer/ReleaseBuffer remain on one owner thread.
 use crate::cpal::{DeviceDirection, NativeAudioError};
 use crate::ports::{self, CaptureFlags, CaptureIngress, FrameReader, PortTelemetry};
+use audiokit::backend::{CapturePort, CaptureRead};
 use audiokit::resample_format::ResampleBlockFormat as PcmFormat;
-use audiokit::{AudioError, AudioFormat, AudioResult};
+use audiokit::{
+    AudioError, AudioFormat, AudioResult, ClockDomain, ClockTimestamp, SampleFrames,
+    TimestampQuality,
+};
 use std::{
     mem::size_of,
-    pin::Pin,
+    ptr::NonNull,
     slice,
     sync::{
         Arc, Mutex,
@@ -23,6 +27,9 @@ const CAPTURE_WAIT_MS: u32 = 100;
 /// Process loopback port with exclusive raw-frame reader and observable terminal state.
 pub struct WasapiProcessCapture {
     reader: FrameReader,
+    pending: Option<ports::DeviceFrame>,
+    next_position: Option<u64>,
+    domain: ClockDomain,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     telemetry: Arc<PortTelemetry>,
@@ -36,6 +43,23 @@ impl WasapiProcessCapture {
         include_tree: bool,
         format: AudioFormat,
         queue_ms: u16,
+    ) -> Result<Self, NativeAudioError> {
+        Self::open_with_domain(
+            process_id,
+            include_tree,
+            format,
+            queue_ms,
+            ClockDomain::new(2).expect("nonzero clock domain"),
+        )
+    }
+
+    /// Opens a non-self PID using an explicit clock domain for [`CapturePort`] reads.
+    pub fn open_with_domain(
+        process_id: u32,
+        include_tree: bool,
+        format: AudioFormat,
+        queue_ms: u16,
+        domain: ClockDomain,
     ) -> Result<Self, NativeAudioError> {
         ensure_supported_windows_build()?;
         let shape = PcmFormat::new(format.sample_rate_hz(), format.channels(), 20)
@@ -91,18 +115,30 @@ impl WasapiProcessCapture {
         match started.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 reader,
+                pending: None,
+                next_position: None,
+                domain,
                 stop,
                 worker: Some(worker),
                 telemetry,
                 failure,
             }),
-            result => {
+            Ok(Err(e)) => {
                 stop.store(true, Ordering::Release);
                 let _ = worker.join();
-                Err(match result {
-                    Ok(Err(e)) => e,
-                    _ => NativeAudioError::Backend("WASAPI startup failed/timed out".into()),
-                })
+                Err(e)
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                stop.store(true, Ordering::Release);
+                let _ = worker.join();
+                Err(NativeAudioError::Backend(
+                    "WASAPI worker exited during startup".into(),
+                ))
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                // Do not block forever joining a thread wedged inside a Win32/COM call.
+                stop.store(true, Ordering::Release);
+                Err(NativeAudioError::Backend("WASAPI startup timed out".into()))
             }
         }
     }
@@ -112,11 +148,11 @@ impl WasapiProcessCapture {
     }
     /// Reads one frame with device position, QPC-derived raw timestamp and native flags.
     pub fn read_device_frame(&mut self) -> Option<ports::DeviceFrame> {
-        self.reader.pop()
+        self.pending.take().or_else(|| self.reader.pop())
     }
     /// Returns native queue depth in per-channel frames.
     pub fn queued_frames(&self) -> usize {
-        self.reader.queued_frames()
+        self.reader.queued_frames() + usize::from(self.pending.is_some())
     }
     /// Returns PCM-free health; raw device time is not claimed as mapped host time.
     pub fn telemetry(&self) -> Arc<PortTelemetry> {
@@ -136,6 +172,61 @@ impl WasapiProcessCapture {
         }
         self.telemetry.stop();
         Ok(())
+    }
+}
+impl CapturePort for WasapiProcessCapture {
+    fn format(&self) -> AudioFormat {
+        self.reader.format()
+    }
+    fn read_into(&mut self, output: &mut [f32]) -> AudioResult<Option<CaptureRead>> {
+        let format = self.reader.format();
+        format.frames_in(output.len())?;
+        if output.is_empty() {
+            return Ok(None);
+        }
+        if self.telemetry.snapshot().error_code != 0 {
+            return Err(AudioError::DeviceLost(
+                "WASAPI process loopback capture failed".into(),
+            ));
+        }
+        let Some(first) = self.read_device_frame() else {
+            return Ok(None);
+        };
+        let gap = self
+            .next_position
+            .map(|p| first.sample_position.saturating_sub(p))
+            .unwrap_or(0);
+        let channels = usize::from(format.channels());
+        output[..channels].copy_from_slice(&first.samples[..channels]);
+        let mut frames = 1_u64;
+        let mut next = first.sample_position.wrapping_add(1);
+        for destination in output[channels..].chunks_exact_mut(channels) {
+            let Some(frame) = self.reader.pop() else {
+                break;
+            };
+            if frame.sample_position != next || frame.flags.discontinuity {
+                self.pending = Some(frame);
+                break;
+            }
+            destination.copy_from_slice(&frame.samples[..channels]);
+            frames += 1;
+            next = next.wrapping_add(1);
+        }
+        self.next_position = Some(next);
+        Ok(Some(CaptureRead {
+            frames: SampleFrames::new(frames),
+            gap_before: SampleFrames::new(gap),
+            timestamp: ClockTimestamp {
+                domain: self.domain,
+                sample_position: first.sample_position,
+                monotonic_ns: None,
+                quality: TimestampQuality::Unavailable,
+                uncertainty_ns: None,
+            },
+        }))
+    }
+    fn stop(&mut self) -> AudioResult<()> {
+        WasapiProcessCapture::stop(self)
     }
 }
 impl Drop for WasapiProcessCapture {
@@ -247,7 +338,7 @@ struct CaptureState {
     _activation: ProcessLoopbackActivation,
     capture: Audio::IAudioCaptureClient,
     _event: HandleGuard,
-    _process: HandleGuard,
+    _process: Option<HandleGuard>,
 }
 
 fn start_capture(
@@ -255,35 +346,43 @@ fn start_capture(
     include_process_tree: bool,
     format: PcmFormat,
 ) -> Result<CaptureState, NativeAudioError> {
-    let process =
-        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process_id) }.map_err(|error| {
-            NativeAudioError::DeviceUnavailable {
-                direction: DeviceDirection::Input,
-                detail: format!("target process {process_id} is unavailable: {error}"),
+    // Only monitor process exit in include mode; in exclude mode the excluded process
+    // exiting must not abort system-audio capture. Elevated/PPL targets may deny
+    // OpenProcess(PROCESS_SYNCHRONIZE) while still allowing Windows Audio Service activation.
+    let process = if include_process_tree {
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process_id) } {
+            Ok(handle) => {
+                let guard = HandleGuard(handle);
+                match unsafe { WaitForMultipleObjects(&[guard.0], false, 0) } {
+                    WAIT_OBJECT_0 => return Err(process_unavailable(process_id)),
+                    WAIT_TIMEOUT => Some(guard),
+                    _ => {
+                        return Err(NativeAudioError::Backend(format!(
+                            "verify target process {process_id}: {}",
+                            WindowsError::from_thread()
+                        )));
+                    }
+                }
             }
-        })?;
-    let process = HandleGuard(process);
-    match unsafe { WaitForMultipleObjects(&[process.0], false, 0) } {
-        WAIT_OBJECT_0 => return Err(process_unavailable(process_id)),
-        WAIT_TIMEOUT => {}
-        _ => {
-            return Err(NativeAudioError::Backend(format!(
-                "verify target process {process_id}: {}",
-                WindowsError::from_thread()
-            )));
+            Err(_) => None,
         }
-    }
+    } else {
+        None
+    };
 
-    // Keep the process object open for the entire capture so a recycled PID cannot retarget it.
-    let activation = ProcessLoopbackActivation::activate(process_id, include_process_tree)?;
-    let client = activation.client().clone();
-    if unsafe { WaitForMultipleObjects(&[process.0], false, 0) } == WAIT_OBJECT_0 {
-        return Err(process_unavailable(process_id));
-    }
+    // Declare event BEFORE activation/client so reverse-order local drops on any error
+    // path always release IAudioClient before CloseHandle(event).
     let event = HandleGuard(
         unsafe { CreateEventW(None, false, false, None) }
             .map_err(|error| NativeAudioError::Backend(format!("create WASAPI event: {error}")))?,
     );
+    let activation = ProcessLoopbackActivation::activate(process_id, include_process_tree)?;
+    let client = activation.client().clone();
+    if let Some(ref guard) = process
+        && unsafe { WaitForMultipleObjects(&[guard.0], false, 0) } == WAIT_OBJECT_0
+    {
+        return Err(process_unavailable(process_id));
+    }
     let wave_format = pcm16_wave_format(format);
     let stream_flags = Audio::AUDCLNT_STREAMFLAGS_LOOPBACK
         | Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -314,12 +413,16 @@ fn start_capture(
         unsafe { client.GetService::<Audio::IAudioCaptureClient>() }.map_err(|error| {
             NativeAudioError::Backend(format!("open WASAPI capture client: {error}"))
         })?;
-    if unsafe { WaitForMultipleObjects(&[process.0], false, 0) } == WAIT_OBJECT_0 {
+    if let Some(ref guard) = process
+        && unsafe { WaitForMultipleObjects(&[guard.0], false, 0) } == WAIT_OBJECT_0
+    {
         return Err(process_unavailable(process_id));
     }
     unsafe { client.Start() }
         .map_err(|error| NativeAudioError::Backend(format!("start WASAPI capture: {error}")))?;
-    if unsafe { WaitForMultipleObjects(&[process.0], false, 0) } == WAIT_OBJECT_0 {
+    if let Some(ref guard) = process
+        && unsafe { WaitForMultipleObjects(&[guard.0], false, 0) } == WAIT_OBJECT_0
+    {
         let _ = unsafe { client.Stop() };
         return Err(process_unavailable(process_id));
     }
@@ -361,6 +464,7 @@ impl ProcessLoopbackActivation {
     /// Activates on the current COM-initialized owner thread and retains asynchronous arguments.
     /// Caller keeps the target process handle live and enforces its capture/permission policy.
     pub fn activate(process_id: u32, include_process_tree: bool) -> Result<Self, NativeAudioError> {
+        ensure_supported_windows_build()?;
         if process_id == 0 || process_id == std::process::id() {
             return Err(NativeAudioError::UnsupportedConfig(
                 "process loopback requires a non-self, nonzero PID".into(),
@@ -374,41 +478,39 @@ impl ProcessLoopbackActivation {
     }
 }
 
-// Both pointees become immutable before sharing. The only pointer in the blob
-// addresses its own pinned parameters; neither structure contains a COM object.
+// Both heap pointees are owned via raw pointers (never moved as Box after pBlobData
+// is derived) to avoid Stacked-Borrows invalidation across ActivateAudioInterfaceAsync.
 struct ActivationLifetime {
-    blob: Pin<Box<PROPVARIANT>>,
-    _parameters: Pin<Box<Audio::AUDIOCLIENT_ACTIVATION_PARAMS>>,
+    blob: NonNull<PROPVARIANT>,
+    parameters: NonNull<Audio::AUDIOCLIENT_ACTIVATION_PARAMS>,
 }
 impl Drop for ActivationLifetime {
     fn drop(&mut self) {
-        // PROPVARIANT normally frees VT_BLOB with CoTaskMemFree. This blob BORROWS
-        // a Rust-owned pinned Box instead: disarm that foreign deallocator first.
+        // PROPVARIANT normally frees VT_BLOB with CoTaskMemFree. This blob borrows
+        // our Rust-owned allocation: disarm VT_BLOB first, then free blob and parameters.
         // SAFETY: the last Arc gives exclusive access; Windows has released its handler.
         unsafe {
-            let value = &mut *self.blob.as_mut().get_mut().Anonymous.Anonymous;
+            let blob = self.blob.as_mut();
+            let value = &mut *blob.Anonymous.Anonymous;
             value.vt = VT_EMPTY;
             value.Anonymous.blob = BLOB::default();
+            drop(Box::from_raw(self.blob.as_ptr()));
+            drop(Box::from_raw(self.parameters.as_ptr()));
         }
     }
 }
-// SAFETY: ownership keeps both immutable pinned allocations live across threads;
-// Windows only reads them, and no public API exposes mutation or the raw pointer.
+// SAFETY: ownership keeps both immutable heap allocations live across threads;
+// Windows only reads them, and no public API exposes mutation or the raw pointers.
 unsafe impl Send for ActivationLifetime {}
 // SAFETY: all access after construction is read-only, including the native activation call.
 unsafe impl Sync for ActivationLifetime {}
 
 fn activation_lifetime(process_id: u32, include_process_tree: bool) -> Arc<ActivationLifetime> {
-    // The async API retains raw pointers, so pin both structures through capture teardown.
-    let mut parameters = Box::pin(Audio::AUDIOCLIENT_ACTIVATION_PARAMS {
+    let mut params = Audio::AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: Audio::AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: Audio::AUDIOCLIENT_ACTIVATION_PARAMS_0::default(),
-    });
-    parameters
-        .as_mut()
-        .get_mut()
-        .Anonymous
-        .ProcessLoopbackParams = Audio::AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    };
+    params.Anonymous.ProcessLoopbackParams = Audio::AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
         TargetProcessId: process_id,
         ProcessLoopbackMode: if include_process_tree {
             Audio::PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
@@ -416,21 +518,23 @@ fn activation_lifetime(process_id: u32, include_process_tree: bool) -> Arc<Activ
             Audio::PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
         },
     };
-    let mut activation = Box::pin(PROPVARIANT::default());
-    // SAFETY: we set the discriminant and matching union arm before publishing;
-    // the blob points only to the owned pinned parameters, never a temporary.
+    let parameters_ptr = Box::into_raw(Box::new(params));
+    let mut prop = PROPVARIANT::default();
+    // SAFETY: parameters_ptr stays valid and unmoved until ActivationLifetime::drop
+    // disarms prop and frees both allocations.
     unsafe {
-        let value = &mut *activation.as_mut().get_mut().Anonymous.Anonymous;
+        let value = &mut *prop.Anonymous.Anonymous;
         value.vt = VT_BLOB;
         value.Anonymous.blob = BLOB {
             cbSize: size_of::<Audio::AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-            pBlobData: std::ptr::from_mut(parameters.as_mut().get_mut()).cast(),
+            pBlobData: parameters_ptr.cast(),
         };
     }
-
+    let blob_ptr = Box::into_raw(Box::new(prop));
     Arc::new(ActivationLifetime {
-        blob: activation,
-        _parameters: parameters,
+        // SAFETY: Box::into_raw never returns null.
+        blob: unsafe { NonNull::new_unchecked(blob_ptr) },
+        parameters: unsafe { NonNull::new_unchecked(parameters_ptr) },
     })
 }
 fn activate_process_loopback(
@@ -449,7 +553,7 @@ fn activate_process_loopback(
         Audio::ActivateAudioInterfaceAsync(
             Audio::VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &Audio::IAudioClient::IID,
-            Some(lifetime.blob.as_ref().get_ref()),
+            Some(lifetime.blob.as_ref()),
             &handler,
         )
     }
@@ -517,18 +621,29 @@ fn capture_packets(
     stop: &AtomicBool,
 ) -> Result<(), NativeAudioError> {
     let channels = usize::from(format.channels);
-    let handles = [state._event.0, state._process.0];
+    let mut handles = [state._event.0, HANDLE::default()];
+    let handle_count = if let Some(ref proc_handle) = state._process {
+        handles[1] = proc_handle.0;
+        2
+    } else {
+        1
+    };
+    let mut pending_discontinuity = false;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: handles remain owned/live by CaptureState on this worker.
-        let status = unsafe { WaitForMultipleObjects(&handles, false, CAPTURE_WAIT_MS) };
+        let status =
+            unsafe { WaitForMultipleObjects(&handles[..handle_count], false, CAPTURE_WAIT_MS) };
         if status == WAIT_TIMEOUT {
             continue;
         }
-        if status.0 == WAIT_OBJECT_0.0 + 1 {
+        if handle_count == 2 && status.0 == WAIT_OBJECT_0.0 + 1 {
             return Err(process_unavailable(state.process_id));
         }
         if status != WAIT_OBJECT_0 {
-            return Err(NativeAudioError::Backend("WASAPI event wait failed".into()));
+            return Err(NativeAudioError::Backend(format!(
+                "WASAPI event wait failed: {}",
+                WindowsError::from_thread()
+            )));
         }
         loop {
             // SAFETY: all capture operations occur on the original COM owner thread.
@@ -550,9 +665,14 @@ fn capture_packets(
                 )
             }
             .map_err(|e| NativeAudioError::Backend(format!("read WASAPI buffer: {e}")))?;
+            // AUDCLNT_S_BUFFER_EMPTY returns Ok with frames == 0 and must NOT call ReleaseBuffer.
+            if frames == 0 {
+                break;
+            }
             let guard = CaptureBuffer {
                 capture: &state.capture,
                 frames,
+                released: false,
             };
             let native_flags = decode_capture_flags(flags);
             if !native_flags.silent && data.is_null() {
@@ -560,21 +680,34 @@ fn capture_packets(
                     "null non-silent WASAPI buffer".into(),
                 ));
             }
-            let samples = frames as usize * channels;
-            let packet = if native_flags.silent {
+            let byte_len = (frames as usize)
+                .checked_mul(channels)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| {
+                    NativeAudioError::Backend("WASAPI capture packet byte length overflow".into())
+                })?;
+            let raw_bytes = if native_flags.silent {
                 None
             } else {
-                // SAFETY: requested PCM16 layout is aligned and GetBuffer keeps samples valid.
-                Some(unsafe { slice::from_raw_parts(data.cast::<i16>(), samples) })
+                // SAFETY: GetBuffer provides `byte_len` readable bytes until ReleaseBuffer;
+                // reading as &[u8] requires only 1-byte alignment and avoids unaligned i16 UB.
+                Some(unsafe { slice::from_raw_parts(data, byte_len) })
             };
             ingress.begin_callback();
-            ingress.set_device_position(position);
+            if !native_flags.timestamp_error {
+                ingress.set_device_position(position);
+            }
+            if native_flags.discontinuity {
+                pending_discontinuity = true;
+            }
             for index in 0..frames as usize {
                 let mut converted = [0.0; 32];
-                if let Some(packet) = packet {
+                if let Some(bytes) = raw_bytes {
+                    let frame_offset = index * channels * 2;
                     for channel in 0..channels {
-                        converted[channel] =
-                            f32::from(packet[index * channels + channel]) / 32768.0;
+                        let off = frame_offset + channel * 2;
+                        let sample = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                        converted[channel] = f32::from(sample) / 32768.0;
                     }
                 }
                 let stamp = if native_flags.timestamp_error {
@@ -585,10 +718,12 @@ fn capture_packets(
                     })
                 };
                 let flags = CaptureFlags {
-                    discontinuity: native_flags.discontinuity && index == 0,
+                    discontinuity: pending_discontinuity,
                     ..native_flags
                 };
-                ingress.push(&converted[..channels], stamp, flags);
+                if ingress.push(&converted[..channels], stamp, flags) {
+                    pending_discontinuity = false;
+                }
             }
             guard.release()?;
         }
@@ -606,18 +741,19 @@ fn decode_capture_flags(flags: u32) -> CaptureFlags {
 struct CaptureBuffer<'a> {
     capture: &'a Audio::IAudioCaptureClient,
     frames: u32,
+    released: bool,
 }
 impl CaptureBuffer<'_> {
     fn release(mut self) -> Result<(), NativeAudioError> {
-        let frames = std::mem::take(&mut self.frames);
+        self.released = true;
         // SAFETY: exactly one same-thread ReleaseBuffer pairs the successful GetBuffer.
-        unsafe { self.capture.ReleaseBuffer(frames) }
+        unsafe { self.capture.ReleaseBuffer(self.frames) }
             .map_err(|e| NativeAudioError::Backend(format!("release WASAPI buffer: {e}")))
     }
 }
 impl Drop for CaptureBuffer<'_> {
     fn drop(&mut self) {
-        if self.frames != 0 {
+        if !self.released {
             // SAFETY: error-path release occurs before leaving the COM owner thread.
             let _ = unsafe { self.capture.ReleaseBuffer(self.frames) };
         }
@@ -638,11 +774,11 @@ mod tests {
     fn abandoned_activation_receiver_keeps_arguments_live_until_handler_release() {
         let lifetime = activation_lifetime(42, true);
         let weak = Arc::downgrade(&lifetime);
-        // SAFETY: helper initialized this exact discriminant/union arm; allocations are pinned.
-        let blob = unsafe { lifetime.blob.Anonymous.Anonymous.Anonymous.blob };
+        // SAFETY: helper initialized this exact discriminant/union arm; allocations stay live via Arc.
+        let blob = unsafe { (*lifetime.blob.as_ref().Anonymous.Anonymous).Anonymous.blob };
         assert_eq!(
             blob.pBlobData.cast_const(),
-            std::ptr::from_ref(lifetime._parameters.as_ref().get_ref()).cast::<u8>()
+            lifetime.parameters.as_ptr().cast_const().cast::<u8>()
         );
         let (sender, receiver) = std_mpsc::sync_channel(1);
         let handler: Audio::IActivateAudioInterfaceCompletionHandler =

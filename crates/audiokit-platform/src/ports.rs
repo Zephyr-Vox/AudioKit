@@ -260,9 +260,8 @@ impl FrameWriter {
             }
             accepted += 1;
         }
-        self.telemetry
-            .dropped
-            .fetch_add(frames.get() - accepted, Ordering::Relaxed);
+        let _ = frames;
+        // An unaccepted suffix is returned to the caller as backpressure for retry, not dropped.
         self.telemetry
             .high_water
             .fetch_max(self.producer.len() as u64, Ordering::Relaxed);

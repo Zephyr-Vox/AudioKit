@@ -96,13 +96,13 @@ pub fn list_devices() -> Result<Vec<AudioDeviceInfo>, NativeAudioError> {
         .map_err(|error| map_cpal_error(error, None))?;
     let mut result = Vec::new();
     for device in devices {
-        let id = device
-            .id()
-            .map_err(|error| map_cpal_error(error, None))?
-            .to_string();
-        let description = device
-            .description()
-            .map_err(|error| map_cpal_error(error, None))?;
+        let Ok(id) = device.id() else {
+            continue;
+        };
+        let id = id.to_string();
+        let Ok(description) = device.description() else {
+            continue;
+        };
         result.push(AudioDeviceInfo {
             default_input: default_input.as_deref() == Some(id.as_str()),
             default_output: default_output.as_deref() == Some(id.as_str()),
@@ -184,12 +184,14 @@ fn choose_config(
         .filter_map(|r| {
             let precision = match r.sample_format() {
                 SampleFormat::F32 => 0,
-                SampleFormat::I16 => 1,
+                SampleFormat::I24 => 1,
                 SampleFormat::I32 => 2,
-                SampleFormat::F64 => 3,
-                SampleFormat::U16 => 4,
-                SampleFormat::U8 => 5,
-                SampleFormat::I8 => 6,
+                SampleFormat::I16 => 3,
+                SampleFormat::F64 => 4,
+                SampleFormat::U24 => 5,
+                SampleFormat::U16 => 6,
+                SampleFormat::U8 => 7,
+                SampleFormat::I8 => 8,
                 _ => return None,
             };
             let rate = preferred
@@ -202,11 +204,12 @@ fn choose_config(
             } else {
                 2
             };
+            // Match channel layout and sample rate before tie-breaking by sample format precision.
             let score = (
-                precision,
                 class,
                 r.channels().abs_diff(u16::from(preferred.channels())),
                 rate.abs_diff(preferred.sample_rate_hz()),
+                precision,
             );
             Some((score, r.try_with_sample_rate(rate)?))
         })
@@ -332,6 +335,12 @@ impl CpalCapture {
         queue_ms: u16,
         domain: ClockDomain,
     ) -> Result<Self, NativeAudioError> {
+        #[cfg(not(windows))]
+        if direction == DeviceDirection::Output {
+            return Err(NativeAudioError::UnsupportedPlatform(
+                "CPAL output-endpoint loopback capture is only supported on Windows WASAPI".into(),
+            ));
+        }
         let device = resolve_device(direction, selected)?;
         let supported = choose_config(&device, direction, preferred)?;
         let sample_format = supported.sample_format();
@@ -363,9 +372,11 @@ impl CpalCapture {
         let stream = match sample_format {
             SampleFormat::I8 => build!(i8),
             SampleFormat::I16 => build!(i16),
+            SampleFormat::I24 => build!(cpal::I24),
             SampleFormat::I32 => build!(i32),
             SampleFormat::U8 => build!(u8),
             SampleFormat::U16 => build!(u16),
+            SampleFormat::U24 => build!(cpal::U24),
             SampleFormat::F32 => build!(f32),
             SampleFormat::F64 => build!(f64),
             _ => {
@@ -438,7 +449,7 @@ impl CapturePort for CpalCapture {
         let channels = usize::from(format.channels());
         output[..channels].copy_from_slice(&first.samples[..channels]);
         let mut frames = 1_u64;
-        let mut next = first.sample_position + 1;
+        let mut next = first.sample_position.wrapping_add(1);
         for destination in output[channels..].chunks_exact_mut(channels) {
             let Some(frame) = self.reader.pop() else {
                 break;
@@ -449,7 +460,7 @@ impl CapturePort for CpalCapture {
             }
             destination.copy_from_slice(&frame.samples[..channels]);
             frames += 1;
-            next += 1;
+            next = next.wrapping_add(1);
         }
         self.next_position = Some(next);
         // CPAL raw clock is not mapped to the host's monotonic epoch. Do not mark it measured.
@@ -530,9 +541,11 @@ impl CpalPlayback {
         let stream = match sample_format {
             SampleFormat::I8 => build!(i8),
             SampleFormat::I16 => build!(i16),
+            SampleFormat::I24 => build!(cpal::I24),
             SampleFormat::I32 => build!(i32),
             SampleFormat::U8 => build!(u8),
             SampleFormat::U16 => build!(u16),
+            SampleFormat::U24 => build!(cpal::U24),
             SampleFormat::F32 => build!(f32),
             SampleFormat::F64 => build!(f64),
             _ => {
