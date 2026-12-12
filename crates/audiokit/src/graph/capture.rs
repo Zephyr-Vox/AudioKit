@@ -32,6 +32,8 @@ pub struct CaptureGraphStats {
     pub encoded_frames: u64,
     /// Encoded packet count.
     pub packets: u64,
+    /// Zero frames used by the continuous resampler to flush filter history at EOF.
+    pub resampler_eof_padding_frames: u64,
     /// Zero frames to complete an APM quantum at EOF.
     pub processing_eof_padding_frames: u64,
     /// Zero frames to complete a codec packet at EOF.
@@ -59,6 +61,16 @@ pub struct CapturePacket {
     pub sample_position: u64,
 }
 
+/// Borrowed view of one encoded outbound packet and its pre-codec PCM emitted without allocation.
+pub struct CapturePacketRef<'a> {
+    /// Complete backend payload; no protocol headers or private timestamps are injected.
+    pub payload: &'a [u8],
+    /// Normalized pre-codec PCM, mono for voice and stereo for desktop.
+    pub pcm: &'a [f32],
+    /// First encoded frame's per-channel output cursor.
+    pub sample_position: u64,
+}
+
 /// Exclusive synchronous capture pipeline. Hosts own device polling, permissions and network tasks.
 pub struct CaptureGraph {
     config: CaptureGraphConfig,
@@ -67,6 +79,8 @@ pub struct CaptureGraph {
     packet_fifo: VecDeque<f32>,
     packet_samples: usize,
     packet_buffer: Vec<u8>,
+    converted_scratch: Vec<f32>,
+    packet_pcm_scratch: Vec<f32>,
     stats: CaptureGraphStats,
     state: GraphState,
 }
@@ -133,13 +147,21 @@ impl CaptureGraph {
             resampler_delay_frames: frontend_stats.resampler_delay_frames,
             ..Default::default()
         };
+        let converted_cap =
+            ((u64::from(format.sample_rate_hz()) * u64::from(config.max_ingress_ms)) / 1000 + 64)
+                as usize
+                * usize::from(format.channels());
         Ok(Self {
             config,
             encoder,
             frontend,
-            packet_fifo: VecDeque::new(),
+            packet_fifo: VecDeque::with_capacity(
+                packet_samples.saturating_mul(4).max(converted_cap),
+            ),
             packet_samples,
             packet_buffer: vec![0; config.max_payload_bytes],
+            converted_scratch: Vec::with_capacity(converted_cap),
+            packet_pcm_scratch: vec![0.0; packet_samples],
             stats,
             state: GraphState::Running,
         })
@@ -152,48 +174,82 @@ impl CaptureGraph {
     pub fn state(&self) -> GraphState {
         self.state
     }
+    /// Updates encoder target bitrate in bits per second without resetting prediction history.
+    pub fn set_target_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
+        if self.state != GraphState::Running {
+            return Err(AudioError::Cancelled);
+        }
+        self.encoder.set_target_bitrate_bps(bits_per_second)
+    }
     /// Returns cumulative signal/execution/delay accounting without PCM or credentials.
     pub fn statistics(&self) -> CaptureGraphStats {
         let mut stats = self.stats;
         let frontend = self.frontend.statistics();
         stats.input_frames = frontend.input_frames;
+        stats.resampler_eof_padding_frames = frontend.resampler_eof_padding_frames;
         stats.processing_eof_padding_frames = frontend.processing_eof_padding_frames;
         stats.processing_execution_ns = frontend.processing_execution_ns;
         stats
     }
-    /// Admits a bounded arbitrary native block, preserving callback remainders in FIFOs.
-    pub fn push_native(&mut self, pcm: &[f32]) -> AudioResult<Vec<CapturePacket>> {
+    /// Returns live statistics from the active voice processor (for example AEC ERLE and delay),
+    /// or `None` when voice processing is bypassed.
+    pub fn processor_statistics(&self) -> Option<crate::backend::VoiceProcessingStats> {
+        self.frontend.processor_statistics()
+    }
+    /// Admits a bounded arbitrary native block and delivers each encoded packet via `on_packet`
+    /// without steady-state heap allocations in `audiokit`.
+    pub fn push_native_with<F>(&mut self, pcm: &[f32], mut on_packet: F) -> AudioResult<()>
+    where
+        F: FnMut(CapturePacketRef<'_>) -> AudioResult<()>,
+    {
         if self.state != GraphState::Running {
             return Err(AudioError::Cancelled);
         }
-        let converted = match self.frontend.push_native(pcm) {
-            Ok(pcm) => pcm,
-            Err(error) => {
-                // Validation rejects untouched input; only an advanced/failed
-                // frontend is terminal. Preserve the production recovery contract.
-                if self.frontend.state() == GraphState::Stopped {
-                    self.abort();
-                }
-                return Err(error);
+        let mut converted = std::mem::take(&mut self.converted_scratch);
+        let front_res = self.frontend.push_native_into(pcm, &mut converted);
+        if let Err(error) = front_res {
+            self.converted_scratch = converted;
+            // Validation rejects untouched input; only an advanced/failed
+            // frontend is terminal. Preserve the production recovery contract.
+            if self.frontend.state() == GraphState::Stopped {
+                self.abort();
             }
-        };
-        let result = self.accept_converted(&converted);
+            return Err(error);
+        }
+        let result = self.accept_converted_with(&converted, &mut on_packet);
+        self.converted_scratch = converted;
         // A failing backend may have advanced history. Never resume a half-consumed graph.
         if result.is_err() {
             self.abort();
         }
         result
     }
-    fn accept_converted(&mut self, pcm: &[f32]) -> AudioResult<Vec<CapturePacket>> {
-        self.packet_fifo.extend(pcm.iter().copied());
+    /// Admits a bounded arbitrary native block, preserving callback remainders in FIFOs.
+    pub fn push_native(&mut self, pcm: &[f32]) -> AudioResult<Vec<CapturePacket>> {
         let mut result = Vec::new();
+        self.push_native_with(pcm, |pkt| {
+            result.push(CapturePacket {
+                payload: pkt.payload.to_vec(),
+                pcm: pkt.pcm.to_vec(),
+                sample_position: pkt.sample_position,
+            });
+            Ok(())
+        })?;
+        Ok(result)
+    }
+    fn accept_converted_with<F>(&mut self, pcm: &[f32], on_packet: &mut F) -> AudioResult<()>
+    where
+        F: FnMut(CapturePacketRef<'_>) -> AudioResult<()>,
+    {
+        self.packet_fifo.extend(pcm.iter().copied());
         while self.packet_fifo.len() >= self.packet_samples {
-            let pcm = self
-                .packet_fifo
-                .drain(..self.packet_samples)
-                .collect::<Vec<_>>();
+            for slot in &mut self.packet_pcm_scratch {
+                *slot = self.packet_fifo.pop_front().expect("complete packet");
+            }
             let started = Instant::now();
-            let len = self.encoder.encode_into(&pcm, &mut self.packet_buffer)?;
+            let len = self
+                .encoder
+                .encode_into(&self.packet_pcm_scratch, &mut self.packet_buffer)?;
             self.stats.encoding_execution_ns = self
                 .stats
                 .encoding_execution_ns
@@ -203,16 +259,17 @@ impl CaptureGraph {
                     "invalid encoded packet length".into(),
                 ));
             }
-            result.push(CapturePacket {
-                payload: self.packet_buffer[..len].to_vec(),
-                pcm,
-                sample_position: self.stats.encoded_frames,
-            });
+            let sample_position = self.stats.encoded_frames;
             self.stats.encoded_frames +=
                 (self.packet_samples / usize::from(self.encoder.format().channels())) as u64;
             self.stats.packets += 1;
+            on_packet(CapturePacketRef {
+                payload: &self.packet_buffer[..len],
+                pcm: &self.packet_pcm_scratch,
+                sample_position,
+            })?;
         }
-        Ok(result)
+        Ok(())
     }
     /// Analyzes an aligned 10 ms actual-playback reference on the same graph owner.
     /// A host without a valid reference must keep AEC disabled; no synthetic reference is invented.
@@ -237,13 +294,37 @@ impl CaptureGraph {
     fn finish_inner(&mut self) -> AudioResult<Vec<CapturePacket>> {
         self.state = GraphState::Draining;
         let tail = self.frontend.finish()?;
-        let mut result = self.accept_converted(&tail)?;
+        let mut result = Vec::new();
+        let mut collect = |pkt: CapturePacketRef<'_>| {
+            result.push(CapturePacket {
+                payload: pkt.payload.to_vec(),
+                pcm: pkt.pcm.to_vec(),
+                sample_position: pkt.sample_position,
+            });
+            Ok(())
+        };
+        self.accept_converted_with(&tail, &mut collect)?;
+        // Flush encoder algorithmic lookahead (e.g., 312 frames = 6.5 ms for Opus) so the final
+        // samples of an utterance or PTT burst are never truncated mid-waveform.
+        if let Some(lookahead) = self.encoder.lookahead()
+            && lookahead.get() > 0
+            && (self.stats.encoded_frames > 0 || !self.packet_fifo.is_empty())
+        {
+            let channels = usize::from(self.encoder.format().channels());
+            let flush_frames = lookahead.get() as usize;
+            self.stats.packet_eof_padding_frames += lookahead.get();
+            self.packet_fifo.extend(std::iter::repeat_n(
+                0.0,
+                flush_frames.saturating_mul(channels),
+            ));
+            self.accept_converted_with(&[], &mut collect)?;
+        }
         if !self.packet_fifo.is_empty() {
             let missing = self.packet_samples - self.packet_fifo.len();
             self.stats.packet_eof_padding_frames +=
                 (missing / usize::from(self.encoder.format().channels())) as u64;
             self.packet_fifo.extend(std::iter::repeat_n(0.0, missing));
-            result.extend(self.accept_converted(&[])?);
+            self.accept_converted_with(&[], &mut collect)?;
         }
         self.state = GraphState::Stopped;
         Ok(result)

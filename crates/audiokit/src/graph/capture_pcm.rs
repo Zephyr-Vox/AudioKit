@@ -149,6 +149,10 @@ pub struct CapturePcmGraph {
     quantum_samples: usize,
     stats: CapturePcmStats,
     state: GraphState,
+    mapped_scratch: Vec<f32>,
+    resample_scratch: Vec<f32>,
+    quantum_scratch: Vec<f32>,
+    render_clamp_scratch: Vec<f32>,
 }
 
 impl CapturePcmGraph {
@@ -201,14 +205,28 @@ impl CapturePcmGraph {
         let quantum_samples = PacketDuration::Ms10
             .frames(config.output_format)?
             .interleaved_samples(config.output_format)?;
+        let max_mapped_samples = ((u64::from(config.input_format.sample_rate_hz())
+            * u64::from(config.max_ingress_ms))
+            / 1000
+            + 16) as usize
+            * usize::from(config.output_format.channels());
+        let max_out_samples = ((u64::from(config.output_format.sample_rate_hz())
+            * u64::from(config.max_ingress_ms))
+            / 1000
+            + 64) as usize
+            * usize::from(config.output_format.channels());
         Ok(Self {
             config,
             processor,
             resampler,
-            fifo: VecDeque::new(),
+            fifo: VecDeque::with_capacity(quantum_samples.saturating_mul(16)),
             quantum_samples,
             stats,
             state: GraphState::Running,
+            mapped_scratch: Vec::with_capacity(max_mapped_samples),
+            resample_scratch: Vec::with_capacity(max_out_samples),
+            quantum_scratch: vec![0.0; quantum_samples],
+            render_clamp_scratch: Vec::new(),
         })
     }
     /// Returns lifecycle state; a stopped graph cannot accept new PCM.
@@ -219,8 +237,14 @@ impl CapturePcmGraph {
     pub fn statistics(&self) -> CapturePcmStats {
         self.stats
     }
-    /// Maps channels, resamples continuously and optionally processes complete 10 ms quanta.
-    pub fn push_native(&mut self, pcm: &[f32]) -> AudioResult<Vec<f32>> {
+    /// Returns live statistics from the active voice processor (for example AEC ERLE and delay),
+    /// or `None` when voice processing is bypassed.
+    pub fn processor_statistics(&self) -> Option<crate::backend::VoiceProcessingStats> {
+        self.processor.as_ref().map(|p| p.statistics())
+    }
+    /// Maps channels, resamples continuously and optionally processes complete 10 ms quanta into `out`
+    /// without steady-state heap allocations once `out` has sufficient capacity.
+    pub fn push_native_into(&mut self, pcm: &[f32], out: &mut Vec<f32>) -> AudioResult<()> {
         if self.state != GraphState::Running {
             return Err(AudioError::Cancelled);
         }
@@ -237,32 +261,64 @@ impl CapturePcmGraph {
             self.config.input_format.sample_rate_hz(),
             self.config.output_format.layout(),
         )?;
-        let mapped = crate::channel::map_channels(self.config.input_format, mapped_format, pcm)?;
+        crate::channel::map_channels_into(
+            self.config.input_format,
+            mapped_format,
+            pcm,
+            &mut self.mapped_scratch,
+        )?;
         self.stats.input_frames += frames;
         let chunk =
             mapped_format.sample_rate_hz() as usize / 10 * usize::from(mapped_format.channels());
+        out.clear();
+        let mapped_len = self.mapped_scratch.len();
+        let mut offset = 0;
         let result = (|| {
-            let mut output = Vec::new();
-            for input in mapped.chunks(chunk) {
-                let converted = self.resampler.push(input)?;
-                output.extend(self.accept(&converted)?);
+            while offset < mapped_len {
+                let end = (offset + chunk).min(mapped_len);
+                self.resample_scratch.clear();
+                self.resampler.push_into(
+                    &self.mapped_scratch[offset..end],
+                    &mut self.resample_scratch,
+                )?;
+                // Temporarily swap scratch so `accept_into` can borrow `&mut self` cleanly.
+                let converted = std::mem::take(&mut self.resample_scratch);
+                let accept_res = self.accept_into(&converted, out);
+                self.resample_scratch = converted;
+                accept_res?;
+                offset = end;
             }
-            Ok(output)
+            Ok(())
         })();
         if result.is_err() {
             self.abort();
         }
         result
     }
-    fn accept(&mut self, pcm: &[f32]) -> AudioResult<Vec<f32>> {
+    /// Maps channels, resamples continuously and optionally processes complete 10 ms quanta.
+    pub fn push_native(&mut self, pcm: &[f32]) -> AudioResult<Vec<f32>> {
         let mut output = Vec::new();
+        self.push_native_into(pcm, &mut output)?;
+        Ok(output)
+    }
+    fn accept_into(&mut self, pcm: &[f32], output: &mut Vec<f32>) -> AudioResult<()> {
+        let before = output.len();
         if let Some(processor) = &mut self.processor {
             self.fifo.extend(pcm.iter().copied());
             while self.fifo.len() >= self.quantum_samples {
-                let mut quantum = self.fifo.drain(..self.quantum_samples).collect::<Vec<_>>();
+                for slot in &mut self.quantum_scratch {
+                    // Sinc resampling legitimately rings slightly above unity on hot valid [-1, 1]
+                    // microphone input; clamp finite overshoot before APM so transients never abort
+                    // live voice capture.
+                    *slot = self
+                        .fifo
+                        .pop_front()
+                        .expect("complete quantum")
+                        .clamp(-1.0, 1.0);
+                }
                 let started = Instant::now();
-                processor.process_capture(&mut quantum)?;
-                if !quantum.iter().all(|v| v.is_finite()) {
+                processor.process_capture(&mut self.quantum_scratch)?;
+                if !self.quantum_scratch.iter().all(|v| v.is_finite()) {
                     return Err(AudioError::Processing(
                         "processor returned non-finite PCM".into(),
                     ));
@@ -274,14 +330,14 @@ impl CapturePcmGraph {
                         .unwrap_or(0)
                         .saturating_add(elapsed),
                 );
-                output.extend(quantum);
+                output.extend_from_slice(&self.quantum_scratch);
             }
         } else {
             output.extend_from_slice(pcm);
         }
-        self.stats.output_frames +=
-            output.len() as u64 / u64::from(self.config.output_format.channels());
-        Ok(output)
+        let added = output.len() - before;
+        self.stats.output_frames += added as u64 / u64::from(self.config.output_format.channels());
+        Ok(())
     }
     /// Supplies one aligned production playback reference; no synthetic reference is invented.
     pub fn analyze_render(&mut self, pcm: &[f32], delay_ms: u32) -> AudioResult<()> {
@@ -292,8 +348,24 @@ impl CapturePcmGraph {
             .processor
             .as_mut()
             .ok_or_else(|| AudioError::Unsupported("capture processing is bypassed".into()))?;
+        let render_format = processor.render_format();
+        let expected = PacketDuration::Ms10
+            .frames(render_format)?
+            .interleaved_samples(render_format)?;
+        if pcm.len() != expected || !pcm.iter().all(|s| s.is_finite()) {
+            return Err(AudioError::InvalidFrame(
+                "invalid render reference quantum".into(),
+            ));
+        }
         processor.set_delay_ms(delay_ms)?;
-        processor.analyze_render(pcm)
+        if pcm.iter().any(|s| s.abs() > 1.0) {
+            self.render_clamp_scratch.clear();
+            self.render_clamp_scratch
+                .extend(pcm.iter().map(|s| s.clamp(-1.0, 1.0)));
+            processor.analyze_render(&self.render_clamp_scratch)
+        } else {
+            processor.analyze_render(pcm)
+        }
     }
     /// Drains the filter and final processor quantum once, retaining explicit padding accounting.
     pub fn finish(&mut self) -> AudioResult<Vec<f32>> {
@@ -305,12 +377,13 @@ impl CapturePcmGraph {
             let tail = self.resampler.finish()?;
             self.stats.resampler_eof_padding_frames =
                 self.resampler.accounting().eof_padding_frames;
-            let mut output = self.accept(&tail)?;
+            let mut output = Vec::new();
+            self.accept_into(&tail, &mut output)?;
             if !self.fifo.is_empty() {
                 let missing = self.quantum_samples - self.fifo.len();
                 self.stats.processing_eof_padding_frames +=
                     missing as u64 / u64::from(self.config.output_format.channels());
-                output.extend(self.accept(&vec![0.0; missing])?);
+                self.accept_into(&vec![0.0; missing], &mut output)?;
             }
             Ok(output)
         })();

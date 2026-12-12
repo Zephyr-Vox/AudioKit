@@ -21,7 +21,7 @@ pub struct JitterBufferConfig {
 impl Default for JitterBufferConfig {
     fn default() -> Self {
         Self {
-            target_ms: 60,
+            target_ms: 40,
             in_band_fec: true,
         }
     }
@@ -80,6 +80,12 @@ impl ReceiveGraphConfig {
         {
             return Err(AudioError::InvalidConfig(
                 "source FIFO needs maximum demand plus ptime and 30 ms filter/rate headroom".into(),
+            ));
+        }
+        let startup_packets = self.jitter.target_ms.div_ceil(duration.milliseconds());
+        if self.max_sequence_distance <= startup_packets {
+            return Err(AudioError::InvalidConfig(
+                "max_sequence_distance must exceed jitter startup window packets".into(),
             ));
         }
         Ok(())
@@ -165,16 +171,133 @@ pub struct ReceiveStats {
     pub decoding_execution_ns: u64,
 }
 
+/// Fixed-capacity sequence-indexed ring backed by a reusable payload buffer pool so steady-state
+/// packet ingress and decode perform zero heap allocations with minimal per-source memory.
+struct PacketRing {
+    /// Indexed by `sequence & mask`; holds `(sequence, buffer_index)` when occupied.
+    slots: Vec<Option<(u16, usize)>>,
+    /// Pooled payload byte buffers reused across packets.
+    buffers: Vec<Vec<u8>>,
+    /// Stack of currently unused indices into `buffers`.
+    free: Vec<usize>,
+    mask: usize,
+    len: usize,
+}
+
+impl PacketRing {
+    fn new(max_sequence_distance: u16) -> Self {
+        let cap = (usize::from(max_sequence_distance) + 2).next_power_of_two();
+        let initial_pool = 8_usize.min(cap);
+        let mut buffers = Vec::with_capacity(cap);
+        let mut free = Vec::with_capacity(cap);
+        for idx in 0..initial_pool {
+            buffers.push(Vec::with_capacity(1024));
+            free.push(idx);
+        }
+        Self {
+            slots: vec![None; cap],
+            buffers,
+            free,
+            mask: cap - 1,
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            if let Some((_, buf_idx)) = slot.take() {
+                self.free.push(buf_idx);
+            }
+        }
+        self.len = 0;
+    }
+
+    fn contains(&self, sequence: u16) -> bool {
+        matches!(self.slots[(sequence as usize) & self.mask], Some((seq, _)) if seq == sequence)
+    }
+
+    fn max_distance_from(&self, base_sequence: u16) -> u16 {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.map(|(seq, _)| seq.wrapping_sub(base_sequence)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn insert(&mut self, sequence: u16, payload: &[u8]) {
+        let slot_idx = (sequence as usize) & self.mask;
+        let buf_idx = if let Some((_, existing_buf)) = self.slots[slot_idx] {
+            existing_buf
+        } else {
+            self.len += 1;
+            if let Some(reused) = self.free.pop() {
+                reused
+            } else {
+                let idx = self.buffers.len();
+                self.buffers
+                    .push(Vec::with_capacity(payload.len().max(512)));
+                idx
+            }
+        };
+        let buf = &mut self.buffers[buf_idx];
+        buf.clear();
+        buf.extend_from_slice(payload);
+        self.slots[slot_idx] = Some((sequence, buf_idx));
+    }
+
+    fn take_buffer(&mut self, sequence: u16) -> Option<usize> {
+        let slot_idx = (sequence as usize) & self.mask;
+        if let Some((seq, buf_idx)) = self.slots[slot_idx]
+            && seq == sequence
+        {
+            self.slots[slot_idx] = None;
+            self.len -= 1;
+            Some(buf_idx)
+        } else {
+            None
+        }
+    }
+
+    fn release_buffer(&mut self, buf_idx: usize) {
+        self.free.push(buf_idx);
+    }
+
+    fn get_payload(&self, sequence: u16) -> Option<&[u8]> {
+        match self.slots[(sequence as usize) & self.mask] {
+            Some((seq, buf_idx)) if seq == sequence => Some(self.buffers[buf_idx].as_slice()),
+            _ => None,
+        }
+    }
+
+    fn remove(&mut self, sequence: u16) {
+        if let Some(buf_idx) = self.take_buffer(sequence) {
+            self.release_buffer(buf_idx);
+        }
+    }
+}
+
 struct Track {
     registration: SourceRegistration,
     decoder: Box<dyn AudioDecoder>,
     duration: PacketDuration,
     pcm: Vec<f32>,
     next: Option<u16>,
-    packets: BTreeMap<u16, EncodedPacket>,
+    packets: PacketRing,
     started: bool,
     first_arrival_ns: Option<u64>,
     last_arrival_ns: Option<u64>,
+    activity_ns: Option<u64>,
+    concealed_streak: u16,
+    consecutive_late: u16,
+    last_late_sequence: Option<u16>,
     rate: SampleRateEstimator,
     media_position: u64,
     last_clock_sequence: Option<u16>,
@@ -208,6 +331,8 @@ pub struct ReceiveGraph {
     state: GraphState,
     last_render_ns: Option<u64>,
     device_rate: SampleRateEstimator,
+    expired_scratch: Vec<SourceKey>,
+    drain_metrics: RenderMetrics,
 }
 impl ReceiveGraph {
     /// Creates an empty graph with bounded admission and exactly one encoded startup policy.
@@ -225,6 +350,8 @@ impl ReceiveGraph {
                 config.render.format.sample_rate_hz(),
                 config.clock_window_ms,
             )?,
+            expired_scratch: Vec::with_capacity(config.render.max_sources),
+            drain_metrics: RenderMetrics::default(),
         })
     }
     /// Returns validated effective graph policy; backend controls remain with backend instances.
@@ -235,6 +362,10 @@ impl ReceiveGraph {
     pub fn set_execution_profiling(&mut self, enabled: bool) {
         self.execution_profiling = enabled;
         self.render.set_execution_profiling(enabled);
+    }
+    /// Enables full 4x oversampled true-peak diagnostics on the underlying render graph.
+    pub fn set_detailed_signal_analysis(&mut self, enabled: bool) {
+        self.render.set_detailed_signal_analysis(enabled);
     }
     /// Returns lifecycle state; abort and drain are explicit and idempotent.
     pub fn state(&self) -> GraphState {
@@ -247,6 +378,49 @@ impl ReceiveGraph {
     /// Returns registered source count, including sources still waiting for their first packet.
     pub fn source_count(&self) -> usize {
         self.tracks.len()
+    }
+    /// Returns the registered epoch for an encoded network track, if present.
+    pub fn track_epoch(&self, key: SourceKey) -> Option<StreamEpoch> {
+        self.tracks.get(&key).map(|t| t.registration.epoch)
+    }
+    /// Registers a local PCM-only source (for example UI sound cues on [`crate::StreamKind::Other`])
+    /// directly in the render graph without a network decoder or packet-expiry timeout.
+    pub fn register_local_pcm_source(
+        &mut self,
+        registration: SourceRegistration,
+    ) -> AudioResult<()> {
+        if self.state != GraphState::Running {
+            return Err(AudioError::Cancelled);
+        }
+        if self.tracks.contains_key(&registration.key) {
+            return Err(AudioError::InvalidConfig(
+                "local PCM key collides with an encoded track".into(),
+            ));
+        }
+        self.render.replace_source(registration)
+    }
+    /// Submits local finite PCM to a previously registered local PCM source without decoding.
+    pub fn push_local_pcm(
+        &mut self,
+        key: SourceKey,
+        epoch: StreamEpoch,
+        pcm: &[f32],
+    ) -> AudioResult<()> {
+        if self.state != GraphState::Running {
+            return Err(AudioError::Cancelled);
+        }
+        if self.tracks.contains_key(&key) {
+            return Err(AudioError::InvalidConfig(
+                "cannot push raw PCM into an encoded track".into(),
+            ));
+        }
+        self.render.push_pcm(key, epoch, pcm)
+    }
+    /// Removes a previously registered local PCM-only source from the render graph.
+    pub fn remove_local_pcm_source(&mut self, key: SourceKey) {
+        if !self.tracks.contains_key(&key) {
+            self.render.remove_source(key);
+        }
     }
     /// Registers an exclusive decoder; replacing an existing key requires a different epoch.
     /// A failed registration leaves existing source/decoder state intact.
@@ -266,10 +440,10 @@ impl ReceiveGraph {
         if self
             .tracks
             .get(&registration.key)
-            .is_some_and(|t| t.registration.epoch == registration.epoch)
+            .is_some_and(|t| registration.epoch.0 <= t.registration.epoch.0)
         {
             return Err(AudioError::InvalidConfig(
-                "replace must use a new source epoch".into(),
+                "replace must use a strictly newer source epoch".into(),
             ));
         }
         let duration = decoder.packet_duration();
@@ -289,10 +463,14 @@ impl ReceiveGraph {
                 duration,
                 pcm,
                 next: None,
-                packets: BTreeMap::new(),
+                packets: PacketRing::new(self.config.max_sequence_distance),
                 started: false,
                 first_arrival_ns: None,
                 last_arrival_ns: None,
+                activity_ns: self.last_render_ns,
+                concealed_streak: 0,
+                consecutive_late: 0,
+                last_late_sequence: None,
                 rate: SampleRateEstimator::new(
                     registration.format.sample_rate_hz(),
                     self.config.clock_window_ms,
@@ -307,71 +485,108 @@ impl ReceiveGraph {
     }
     /// Submits a packet without decoding or rendering. Sequence work and allocations are bounded.
     pub fn push_packet(&mut self, packet: EncodedPacket) -> AudioResult<PacketOutcome> {
+        self.push_packet_bytes(
+            packet.source,
+            packet.epoch,
+            packet.sequence,
+            packet.duration,
+            packet.arrival_ns,
+            &packet.payload,
+        )
+    }
+
+    /// Submits a borrowed encoded payload without allocating on the steady-state ingress path.
+    pub fn push_packet_bytes(
+        &mut self,
+        source: SourceKey,
+        epoch: StreamEpoch,
+        sequence: u16,
+        duration: PacketDuration,
+        arrival_ns: u64,
+        payload: &[u8],
+    ) -> AudioResult<PacketOutcome> {
         if self.state != GraphState::Running {
             return Err(AudioError::Cancelled);
         }
         let track = self
             .tracks
-            .get_mut(&packet.source)
+            .get_mut(&source)
             .ok_or_else(|| AudioError::InvalidConfig("unregistered packet source".into()))?;
-        if packet.epoch != track.registration.epoch {
+        if epoch != track.registration.epoch {
             self.stats.stale_epochs += 1;
             return Ok(PacketOutcome::StaleEpoch);
         }
-        if packet.duration != track.duration
-            || packet.payload.is_empty()
-            || packet.payload.len() > self.config.max_payload_bytes
+        if duration != track.duration
+            || payload.is_empty()
+            || payload.len() > self.config.max_payload_bytes
         {
             return Err(AudioError::MalformedPacket(
                 "invalid duration/empty/oversized packet".into(),
             ));
         }
-        if track
-            .last_arrival_ns
-            .is_some_and(|last| packet.arrival_ns < last)
-        {
+        if track.last_arrival_ns.is_some_and(|last| arrival_ns < last) {
             return Err(AudioError::InvalidFrame(
                 "arrival clock regressed; host must supply a new epoch".into(),
             ));
         }
-        let next = *track.next.get_or_insert(packet.sequence);
-        let backwards = next.wrapping_sub(packet.sequence);
+        let next = *track.next.get_or_insert(sequence);
+        let backwards = next.wrapping_sub(sequence);
         if !track.started && backwards > 0 && backwards <= self.config.max_sequence_distance {
             // Only a bounded startup reorder may move the left edge backwards.
-            let farthest = track
-                .packets
-                .keys()
-                .map(|seq| seq.wrapping_sub(packet.sequence))
-                .max()
-                .unwrap_or(0);
+            let farthest = track.packets.max_distance_from(sequence);
             if farthest <= self.config.max_sequence_distance {
-                track.next = Some(packet.sequence);
+                track.next = Some(sequence);
             }
         }
-        let distance = packet
-            .sequence
-            .wrapping_sub(track.next.expect("next sequence initialized"));
-        if distance >= 0x8000 {
-            self.stats.late += 1;
-            return Ok(PacketOutcome::Late);
-        }
+        let distance = sequence.wrapping_sub(track.next.expect("next sequence initialized"));
         let mut outcome = PacketOutcome::Accepted;
-        if distance > self.config.max_sequence_distance {
+        if distance >= 0x8000 {
+            let advancing_late = track.last_late_sequence.is_some_and(|prev| {
+                let step = sequence.wrapping_sub(prev);
+                step > 0 && step <= self.config.max_sequence_distance
+            });
+            // Recover cleanly from sustained latency steps, PTT/DTX pauses, or peer
+            // sequence restarts without deleting the source or its mute/gain policy.
+            let should_resync = track.packets.is_empty()
+                && (track.concealed_streak >= 2 || (track.consecutive_late >= 2 && advancing_late));
+            if !should_resync {
+                track.consecutive_late = track.consecutive_late.saturating_add(1);
+                track.last_late_sequence = Some(sequence);
+                self.stats.late += 1;
+                return Ok(PacketOutcome::Late);
+            }
             track.decoder.reset()?;
-            self.render.reset_source(track.registration)?;
             track.packets.clear();
-            track.next = Some(packet.sequence);
+            track.next = Some(sequence);
             track.started = false;
-            track.first_arrival_ns = Some(packet.arrival_ns);
+            track.first_arrival_ns = Some(arrival_ns);
             self.stats.resynchronizations += 1;
             outcome = PacketOutcome::Resynchronized;
             track.rate.reset();
             track.last_clock_sequence = None;
             track.media_position = 0;
             track.applied_clock_ppm = 0.0;
-            track.freeze_clock_until_ns = packet.arrival_ns.saturating_add(500_000_000);
+            track.freeze_clock_until_ns = arrival_ns.saturating_add(500_000_000);
+            track.concealed_streak = 0;
+        } else if distance > self.config.max_sequence_distance {
+            track.decoder.reset()?;
+            self.render.reset_source(track.registration)?;
+            track.packets.clear();
+            track.next = Some(sequence);
+            track.started = false;
+            track.first_arrival_ns = Some(arrival_ns);
+            self.stats.resynchronizations += 1;
+            outcome = PacketOutcome::Resynchronized;
+            track.rate.reset();
+            track.last_clock_sequence = None;
+            track.media_position = 0;
+            track.applied_clock_ppm = 0.0;
+            track.freeze_clock_until_ns = arrival_ns.saturating_add(500_000_000);
+            track.concealed_streak = 0;
         }
-        if track.packets.contains_key(&packet.sequence) {
+        track.consecutive_late = 0;
+        track.last_late_sequence = None;
+        if track.packets.contains(sequence) {
             self.stats.duplicates += 1;
             return Ok(PacketOutcome::Duplicate);
         }
@@ -380,26 +595,27 @@ impl ReceiveGraph {
                 "encoded source queue capacity".into(),
             ));
         }
-        track.first_arrival_ns.get_or_insert(packet.arrival_ns);
-        track.last_arrival_ns = Some(packet.arrival_ns);
+        track.first_arrival_ns.get_or_insert(arrival_ns);
+        track.last_arrival_ns = Some(arrival_ns);
+        track.activity_ns = Some(arrival_ns);
         match track.last_clock_sequence {
             None => {
-                track.last_clock_sequence = Some(packet.sequence);
-                track.rate.observe(0, packet.arrival_ns);
+                track.last_clock_sequence = Some(sequence);
+                track.rate.observe(0, arrival_ns);
             }
             Some(previous) => {
-                let distance = packet.sequence.wrapping_sub(previous);
+                let distance = sequence.wrapping_sub(previous);
                 if distance > 0 && distance < 0x8000 {
                     track.media_position = track.media_position.saturating_add(
                         u64::from(distance)
                             * track.duration.frames(track.registration.format)?.get(),
                     );
-                    track.rate.observe(track.media_position, packet.arrival_ns);
-                    track.last_clock_sequence = Some(packet.sequence);
+                    track.rate.observe(track.media_position, arrival_ns);
+                    track.last_clock_sequence = Some(sequence);
                 }
             }
         }
-        track.packets.insert(packet.sequence, packet);
+        track.packets.insert(sequence, payload);
         self.stats.accepted += 1;
         Ok(outcome)
     }
@@ -414,17 +630,30 @@ impl ReceiveGraph {
     }
     /// Services bounded device-clock demand. Caller supplies host-monotonic now, not remote time.
     pub fn render_into(&mut self, output: &mut [f32], now_ns: u64) -> AudioResult<RenderMetrics> {
+        let mut metrics = RenderMetrics::default();
+        self.render_into_with_metrics(output, now_ns, &mut metrics)?;
+        Ok(metrics)
+    }
+    /// Services bounded device-clock demand into `output`, reusing `metrics_out` buffers so the
+    /// steady-state receive/render loop performs zero heap allocations.
+    pub fn render_into_with_metrics(
+        &mut self,
+        output: &mut [f32],
+        now_ns: u64,
+        metrics_out: &mut RenderMetrics,
+    ) -> AudioResult<()> {
         if self.state != GraphState::Running {
             return Err(AudioError::Cancelled);
         }
-        self.service(output, now_ns, false)
+        self.service_into(output, now_ns, false, metrics_out)
     }
-    fn service(
+    fn service_into(
         &mut self,
         output: &mut [f32],
         now_ns: u64,
         draining: bool,
-    ) -> AudioResult<RenderMetrics> {
+        metrics_out: &mut RenderMetrics,
+    ) -> AudioResult<()> {
         let demand = self.config.render.format.frames_in(output.len())?.get();
         if demand == 0
             || demand * 1000
@@ -449,29 +678,28 @@ impl ReceiveGraph {
         self.device_rate
             .observe(self.render.sample_position(), now_ns);
         if !draining {
-            let expired = self
-                .tracks
-                .iter()
-                .filter_map(|(key, track)| {
-                    track
-                        .last_arrival_ns
-                        .filter(|last| {
-                            now_ns.saturating_sub(*last)
-                                > u64::from(self.config.source_expiry_ms) * 1_000_000
-                        })
-                        .map(|_| *key)
-                })
-                .collect::<Vec<_>>();
-            for key in expired {
-                self.remove_source(key);
+            self.expired_scratch.clear();
+            let expiry_ns = u64::from(self.config.source_expiry_ms) * 1_000_000;
+            for (&key, track) in &mut self.tracks {
+                let last = *track.activity_ns.get_or_insert(now_ns);
+                if now_ns.saturating_sub(last) > expiry_ns {
+                    self.expired_scratch.push(key);
+                }
+            }
+            for idx in 0..self.expired_scratch.len() {
+                let key = self.expired_scratch[idx];
+                self.tracks.remove(&key);
+                self.render.remove_source(key);
                 self.stats.expired_sources += 1;
             }
         }
         let decode_before = self.stats.decoding_execution_ns;
         let mut pcm_admission_ns = 0_u64;
         for (key, track) in &mut self.tracks {
-            let correction = if !draining && now_ns >= track.freeze_clock_until_ns {
-                match (self.device_rate.estimate(), track.rate.estimate()) {
+            // Hold the last converged clock correction during freeze/drain windows instead of
+            // slewing back to zero (which disables drift correction under modest packet loss).
+            if !draining && now_ns >= track.freeze_clock_until_ns {
+                let correction = match (self.device_rate.estimate(), track.rate.estimate()) {
                     (Some(device), Some(source)) => {
                         ((1.0 + device.drift_ppm / 1_000_000.0)
                             / (1.0 + source.drift_ppm / 1_000_000.0)
@@ -479,14 +707,12 @@ impl ReceiveGraph {
                             * 1_000_000.0
                     }
                     _ => 0.0,
-                }
-            } else {
-                0.0
-            };
-            let cap = f64::from(self.config.render.max_source_clock_correction_ppm);
-            let step = self.config.clock_slew_ppm_per_second * elapsed_seconds;
-            track.applied_clock_ppm +=
-                (correction.clamp(-cap, cap) - track.applied_clock_ppm).clamp(-step, step);
+                };
+                let cap = f64::from(self.config.render.max_source_clock_correction_ppm);
+                let step = self.config.clock_slew_ppm_per_second * elapsed_seconds;
+                track.applied_clock_ppm +=
+                    (correction.clamp(-cap, cap) - track.applied_clock_ppm).clamp(-step, step);
+            }
             self.render
                 .set_clock_correction(*key, track.applied_clock_ppm.round() as i32)?;
             if !track.started {
@@ -518,32 +744,43 @@ impl ReceiveGraph {
                 let Some(sequence) = track.next else {
                     break;
                 };
-                let packet = track.packets.remove(&sequence);
-                if packet.is_none() {
+                let taken_buf = track.packets.take_buffer(sequence);
+                if taken_buf.is_none() {
                     track.freeze_clock_until_ns = now_ns.saturating_add(500_000_000);
                 }
-                let following = if self.config.jitter.in_band_fec {
-                    track.packets.get(&sequence.wrapping_add(1))
+                let used_fec;
+                let request = if let Some(buf_idx) = taken_buf {
+                    used_fec = false;
+                    track.concealed_streak = 0;
+                    self.stats.decoded_packets += 1;
+                    DecodeRequest::Packet(track.packets.buffers[buf_idx].as_slice())
+                } else if let Some(following) = if self.config.jitter.in_band_fec {
+                    track.packets.get_payload(sequence.wrapping_add(1))
                 } else {
                     None
-                };
-                let request = if let Some(packet) = &packet {
-                    self.stats.decoded_packets += 1;
-                    DecodeRequest::Packet(&packet.payload)
-                } else if let Some(following) = following {
+                } {
+                    used_fec = true;
+                    track.concealed_streak = 0;
                     self.stats.fec_attempts += 1;
-                    DecodeRequest::Fec(&following.payload)
+                    DecodeRequest::Fec(following)
                 } else {
+                    used_fec = false;
+                    track.concealed_streak = track.concealed_streak.saturating_add(1);
                     self.stats.concealed_packets += 1;
                     DecodeRequest::Loss
                 };
                 let expected_frames = track.duration.frames(track.registration.format)?;
-                let started = std::time::Instant::now();
+                let started = self.execution_profiling.then(std::time::Instant::now);
                 let decoded = track.decoder.decode_into(request, &mut track.pcm);
-                self.stats.decoding_execution_ns = self
-                    .stats
-                    .decoding_execution_ns
-                    .saturating_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                if let Some(buf_idx) = taken_buf {
+                    track.packets.release_buffer(buf_idx);
+                }
+                if let Some(start) = started {
+                    self.stats.decoding_execution_ns =
+                        self.stats.decoding_execution_ns.saturating_add(
+                            start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                        );
+                }
                 if !matches!(decoded, Ok(frames) if frames == expected_frames)
                     || !track
                         .pcm
@@ -552,7 +789,10 @@ impl ReceiveGraph {
                 {
                     self.stats.decode_errors += 1;
                     track.decoder.reset()?;
-                    self.render.reset_source(track.registration)?;
+                    if used_fec {
+                        // Drop the corrupt neighbor payload so the next slot does not double-reset.
+                        track.packets.remove(sequence.wrapping_add(1));
+                    }
                     track.freeze_clock_until_ns = now_ns.saturating_add(500_000_000);
                     track.pcm.fill(0.0);
                 }
@@ -568,8 +808,9 @@ impl ReceiveGraph {
                 track.next = Some(sequence.wrapping_add(1));
             }
         }
-        let mut metrics = self.render.render_demand(output, draining)?;
-        if let Some(profile) = &mut metrics.execution_profile {
+        self.render
+            .render_demand_into(output, draining, metrics_out)?;
+        if let Some(profile) = &mut metrics_out.execution_profile {
             profile.decode_ns = Some(
                 self.stats
                     .decoding_execution_ns
@@ -577,7 +818,7 @@ impl ReceiveGraph {
             );
             profile.pcm_admission_ns = Some(pcm_admission_ns);
         }
-        Ok(metrics)
+        Ok(())
     }
     /// Returns clock inference quality and bounds for each source without inventing remote timestamps.
     pub fn clock_metrics(&self) -> Vec<SourceClockMetrics> {
@@ -615,6 +856,10 @@ impl ReceiveGraph {
             track.started = false;
             track.first_arrival_ns = None;
             track.last_arrival_ns = None;
+            track.activity_ns = None;
+            track.concealed_streak = 0;
+            track.consecutive_late = 0;
+            track.last_late_sequence = None;
             track.rate.reset();
             track.last_clock_sequence = None;
             track.media_position = 0;
@@ -639,11 +884,18 @@ impl ReceiveGraph {
             return Ok(0);
         }
         self.begin_drain();
+        if output.is_empty() {
+            return Ok(0);
+        }
         if self.tracks.values().any(|t| !t.packets.is_empty()) {
-            return self.service(output, now_ns, true).map(|m| m.frames);
+            let mut drain_metrics = std::mem::take(&mut self.drain_metrics);
+            let res = self.service_into(output, now_ns, true, &mut drain_metrics);
+            let frames = drain_metrics.frames;
+            self.drain_metrics = drain_metrics;
+            return res.map(|()| frames);
         }
         let frames = self.render.drain_into(output)?;
-        if frames == 0 || self.render.state() == GraphState::Stopped {
+        if self.render.state() == GraphState::Stopped {
             self.state = GraphState::Stopped;
             self.tracks.clear();
         }

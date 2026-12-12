@@ -23,22 +23,22 @@ impl ScalarReference {
             let write_frame = (s.cursor_frame + s.lookahead_frames) % delay_frames;
             let start = write_frame * s.channels;
             s.delay[start..start + s.channels].copy_from_slice(input_frame);
+            s.true_peak_delay[write_frame] = 0.0;
             let true_peak =
                 input_frame
                     .iter()
                     .copied()
                     .enumerate()
-                    .fold(0.0_f64, |peak, (channel, sample)| {
-                        peak.max(s.true_peak_estimator.observe_sample(
-                            f64::from(sample),
-                            channel,
-                            s.channels,
-                        ))
-                    }) as f32;
+                    .fold(0.0_f32, |peak, (channel, sample)| {
+                        peak.max(
+                            s.true_peak_estimator
+                                .observe_sample(sample, channel, s.channels),
+                        )
+                    });
             let true_peak_frame =
                 (write_frame + delay_frames - TRUE_PEAK_GROUP_DELAY_FRAMES) % delay_frames;
             s.true_peak_delay[true_peak_frame] = true_peak;
-            let mut upcoming_target = 1.0_f32;
+            let mut upcoming_target = 1.0_f64;
             let mut scheduled_gain = s.gain;
             for distance in 0..=s.attack_frames {
                 let frame_index = (s.cursor_frame + distance) % delay_frames;
@@ -47,17 +47,17 @@ impl ScalarReference {
                     .iter()
                     .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
                 let peak = sample_peak.max(s.true_peak_delay[frame_index]);
-                let target = if peak > s.detector_ceiling {
+                let target = f64::from(if peak > s.detector_ceiling {
                     (s.detector_ceiling * (1.0 - 4.0 * f32::EPSILON)) / peak
                 } else {
                     1.0
-                };
+                });
                 upcoming_target = upcoming_target.min(target);
                 if target < s.gain {
                     let candidate_gain = if distance == 0 {
                         target
                     } else {
-                        s.gain + (target - s.gain) / distance as f32
+                        s.gain + (target - s.gain) / distance as f64
                     };
                     scheduled_gain = scheduled_gain.min(candidate_gain);
                 }
@@ -66,14 +66,18 @@ impl ScalarReference {
                 s.gain = scheduled_gain;
             } else if upcoming_target > s.gain {
                 s.gain = upcoming_target + (s.gain - upcoming_target) * s.release_coefficient;
+                if upcoming_target - s.gain <= 1e-7 {
+                    s.gain = upcoming_target;
+                }
             }
-            let reduction = (-20.0 * s.gain.max(f32::MIN_POSITIVE).log10() * 1000.0)
+            let gain_f32 = s.gain as f32;
+            let reduction = (-20.0 * s.gain.max(f64::from(f32::MIN_POSITIVE)).log10() * 1000.0)
                 .ceil()
                 .max(0.0) as u32;
             metrics.max_gain_reduction_millidb = metrics.max_gain_reduction_millidb.max(reduction);
             let output_start = s.cursor_frame * s.channels;
             for channel in 0..s.channels {
-                let mut sample = s.delay[output_start + channel] * s.gain;
+                let mut sample = s.delay[output_start + channel] * gain_f32;
                 if s.gain < 0.999_999 {
                     metrics.attenuated_samples = metrics.attenuated_samples.saturating_add(1);
                 }

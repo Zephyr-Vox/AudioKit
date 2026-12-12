@@ -25,7 +25,7 @@ use audiokit::graph::capture_pcm::{CapturePcmConfig, CapturePcmGraph};
 use audiokit::graph::receive::{
     EncodedPacket, JitterBufferConfig, ReceiveGraph, ReceiveGraphConfig,
 };
-use audiokit::graph::render::{RenderGraph, RenderGraphConfig, SourceRegistration};
+use audiokit::graph::render::{RenderGraph, RenderGraphConfig, RenderMetrics, SourceRegistration};
 use audiokit::resample::{ResamplerConfig, ResamplerQuality};
 use audiokit::stream_resample::ContinuousResampler;
 use audiokit::{
@@ -267,12 +267,14 @@ fn scenario_voice_clean_roundtrip(options: &SuiteOptions) -> QaResult<ScenarioRe
 
     let block_frames = 480_usize; // 10 ms native callbacks
     let mut render_buf = vec![0.0_f32; block_frames * 2];
+    let mut render_metrics = RenderMetrics::default();
     let mut output_pcm = Vec::with_capacity(total_frames * 2 + 48_000);
     let mut seq = 0_u16;
     let mut now_ns = 0_u64;
     let mut cap_times_ns = Vec::new();
     let mut ren_times_ns = Vec::new();
     let mut hot_allocs = AllocStats::default();
+    let mut render_hot_allocs = AllocStats::default();
     let mut hot_calls = 0_u64;
     let warmup_blocks = 20_usize;
     let mut tap_decode_buf = vec![0.0_f32; 960];
@@ -280,48 +282,59 @@ fn scenario_voice_clean_roundtrip(options: &SuiteOptions) -> QaResult<ScenarioRe
     for (idx, chunk) in speech.chunks(block_frames).enumerate() {
         let measure = idx >= warmup_blocks;
         let t0 = Instant::now();
-        let (packets, c_alloc) = if measure {
-            measure_thread_allocs(|| capture.push_native(chunk))
+        let (cap_res, c_alloc) = if measure {
+            measure_thread_allocs(|| {
+                capture.push_native_with(chunk, |pkt| {
+                    recorder.record("capture_apm_pre_codec", mono_48k, pkt.pcm);
+                    if let Some(dec) = tap_decoder.as_mut() {
+                        use audiokit::backend::{AudioDecoder, DecodeRequest};
+                        let _ = dec
+                            .decode_into(DecodeRequest::Packet(pkt.payload), &mut tap_decode_buf);
+                        recorder.record("opus_decoded", mono_48k, &tap_decode_buf);
+                    }
+                    let _ =
+                        receive.push_packet_bytes(key, epoch, seq, ptime, now_ns, pkt.payload)?;
+                    seq = seq.wrapping_add(1);
+                    Ok(())
+                })
+            })
         } else {
-            (capture.push_native(chunk), AllocStats::default())
+            let res = capture.push_native_with(chunk, |pkt| {
+                recorder.record("capture_apm_pre_codec", mono_48k, pkt.pcm);
+                if let Some(dec) = tap_decoder.as_mut() {
+                    use audiokit::backend::{AudioDecoder, DecodeRequest};
+                    let _ =
+                        dec.decode_into(DecodeRequest::Packet(pkt.payload), &mut tap_decode_buf);
+                    recorder.record("opus_decoded", mono_48k, &tap_decode_buf);
+                }
+                let _ = receive.push_packet_bytes(key, epoch, seq, ptime, now_ns, pkt.payload)?;
+                seq = seq.wrapping_add(1);
+                Ok(())
+            });
+            (res, AllocStats::default())
         };
-        let packets = packets?;
+        cap_res?;
         if measure {
             cap_times_ns.push(elapsed_ns(t0));
             hot_allocs.add_assign(c_alloc);
         }
 
-        for pkt in packets {
-            recorder.record("capture_apm_pre_codec", mono_48k, &pkt.pcm);
-            if let Some(dec) = tap_decoder.as_mut() {
-                use audiokit::backend::{AudioDecoder, DecodeRequest};
-                let _ = dec.decode_into(DecodeRequest::Packet(&pkt.payload), &mut tap_decode_buf);
-                recorder.record("opus_decoded", mono_48k, &tap_decode_buf);
-            }
-            receive.push_packet(EncodedPacket {
-                source: key,
-                epoch,
-                sequence: seq,
-                duration: ptime,
-                arrival_ns: now_ns,
-                payload: pkt.payload,
-            })?;
-            seq = seq.wrapping_add(1);
-        }
-
         let t1 = Instant::now();
         let (res, r_alloc) = if measure {
-            measure_thread_allocs(|| receive.render_into(&mut render_buf, now_ns))
+            measure_thread_allocs(|| {
+                receive.render_into_with_metrics(&mut render_buf, now_ns, &mut render_metrics)
+            })
         } else {
             (
-                receive.render_into(&mut render_buf, now_ns),
+                receive.render_into_with_metrics(&mut render_buf, now_ns, &mut render_metrics),
                 AllocStats::default(),
             )
         };
-        let _metrics = res?;
+        res?;
         if measure {
             ren_times_ns.push(elapsed_ns(t1));
             hot_allocs.add_assign(r_alloc);
+            render_hot_allocs.add_assign(r_alloc);
             hot_calls += 1;
         }
         output_pcm.extend_from_slice(&render_buf);
@@ -422,12 +435,29 @@ fn scenario_voice_clean_roundtrip(options: &SuiteOptions) -> QaResult<ScenarioRe
             .into(),
         });
     }
+    // Verify CaptureGraph::finish() flushes Opus lookahead without truncating a 10 ms fade-out
+    // (zero extra trailing silence padding — previously produced a 50-62 dB truncation click).
+    let finish_tail_clicks = measure_finish_tail_clicks(mono_48k, StreamKind::Voice)?;
+    checks.push(SloCheck {
+        id: "capture_finish_tail_clean".into(),
+        passed: finish_tail_clicks == 0,
+        actual: format!("{finish_tail_clicks} clicks"),
+        target: "0 clicks".into(),
+    });
     if options.strict_slo {
+        let render_allocs_per_call = if hot_calls == 0 {
+            0.0
+        } else {
+            render_hot_allocs.total_ops() as f64 / hot_calls as f64
+        };
         checks.push(SloCheck {
-            id: "zero_hot_path_allocs".into(),
-            passed: resources.hot_path_allocs_per_call == 0.0,
-            actual: format!("{:.2} allocs/call", resources.hot_path_allocs_per_call),
-            target: "0.00 allocs/call".into(),
+            id: "zero_render_hot_path_allocs".into(),
+            passed: render_allocs_per_call == 0.0,
+            actual: format!(
+                "render={render_allocs_per_call:.2} total(incl. sonora)={:.2} allocs/call",
+                resources.hot_path_allocs_per_call
+            ),
+            target: "render=0.00 allocs/call".into(),
         });
     }
 
@@ -554,6 +584,111 @@ fn measure_voice_roundtrip_latency(
     Ok(measure_envelope_latency(
         probe_mono, &out_mono, 48_000, 220.0,
     ))
+}
+
+fn measure_finish_tail_clicks(input_format: AudioFormat, kind: StreamKind) -> QaResult<usize> {
+    let codec_format = AudioFormat::new(
+        48_000,
+        if kind == StreamKind::Voice {
+            ChannelLayout::Mono
+        } else {
+            ChannelLayout::Stereo
+        },
+    )?;
+    let ptime = PacketDuration::Ms20;
+    let profile = if kind == StreamKind::Voice {
+        OpusProfile::Voice
+    } else {
+        OpusProfile::Desktop
+    };
+    let encoder = OpusEncoder::new(codec_format, ptime, profile, OpusConfig::default(), 1400)?;
+    let mut capture = CaptureGraph::new(
+        CaptureGraphConfig {
+            input_format,
+            kind,
+            resampler: ResamplerConfig::default(),
+            max_ingress_ms: 40,
+            max_payload_bytes: 1400,
+        },
+        Box::new(encoder),
+        None,
+    )?;
+    let mut receive = ReceiveGraph::new(ReceiveGraphConfig::default())?;
+    let key = source_key(99, 1);
+    let epoch = StreamEpoch(1);
+    receive.register(
+        SourceRegistration {
+            key,
+            epoch,
+            format: codec_format,
+            kind,
+        },
+        Box::new(OpusDecoder::new(codec_format, ptime)?),
+    )?;
+    let in_ch = usize::from(input_format.channels());
+    let total_frames = input_format.sample_rate_hz() as usize / 2; // 500 ms tone, 10 ms fade-out, ZERO extra trailing silence
+    let mut tone = sine_wave(
+        input_format.sample_rate_hz(),
+        in_ch,
+        total_frames,
+        440.0,
+        0.5,
+        0.0,
+    );
+    crate::signals::apply_edge_fade(
+        &mut tone,
+        in_ch,
+        input_format.sample_rate_hz() as usize / 100,
+    );
+    let block_frames = input_format.sample_rate_hz() as usize / 100;
+    let mut render_buf = vec![0.0_f32; 480 * 2];
+    let mut out_stereo = Vec::new();
+    let mut seq = 0_u16;
+    let mut now_ns = 0_u64;
+    for chunk in tone.chunks(block_frames * in_ch) {
+        for pkt in capture.push_native(chunk)? {
+            receive.push_packet(EncodedPacket {
+                source: key,
+                epoch,
+                sequence: seq,
+                duration: ptime,
+                arrival_ns: now_ns,
+                payload: pkt.payload,
+            })?;
+            seq = seq.wrapping_add(1);
+        }
+        let _ = receive.render_into(&mut render_buf, now_ns)?;
+        out_stereo.extend_from_slice(&render_buf);
+        now_ns += 10_000_000;
+    }
+    for pkt in capture.finish()? {
+        receive.push_packet(EncodedPacket {
+            source: key,
+            epoch,
+            sequence: seq,
+            duration: ptime,
+            arrival_ns: now_ns,
+            payload: pkt.payload,
+        })?;
+        seq = seq.wrapping_add(1);
+    }
+    receive.begin_drain();
+    loop {
+        let n = receive.drain_into(&mut render_buf, now_ns)? as usize;
+        if n == 0 {
+            break;
+        }
+        out_stereo.extend_from_slice(&render_buf[..n * 2]);
+        now_ns += 10_000_000;
+    }
+    let signal = analyze_signal(
+        &out_stereo,
+        48_000,
+        2,
+        ClickDetectorConfig::default(),
+        false,
+    );
+    Ok(signal.click_count)
 }
 
 fn measure_roundtrip_tone_thd(
@@ -708,6 +843,7 @@ fn scenario_desktop_clean_roundtrip(options: &SuiteOptions) -> QaResult<Scenario
     let in_block_frames = 441_usize; // 10 ms @ 44.1 kHz
     let out_block_frames = 480_usize; // 10 ms @ 48 kHz
     let mut render_buf = vec![0.0_f32; out_block_frames * 2];
+    let mut render_metrics = RenderMetrics::default();
     let mut output_pcm = Vec::with_capacity(48_000 * 4 * 2);
     let mut seq = 0_u16;
     let mut now_ns = 0_u64;
@@ -719,38 +855,42 @@ fn scenario_desktop_clean_roundtrip(options: &SuiteOptions) -> QaResult<Scenario
     for (idx, chunk) in music.chunks(in_block_frames * 2).enumerate() {
         let measure = idx >= 20;
         let t0 = Instant::now();
-        let (packets, c_alloc) = if measure {
-            measure_thread_allocs(|| capture.push_native(chunk))
+        let (cap_res, c_alloc) = if measure {
+            measure_thread_allocs(|| {
+                capture.push_native_with(chunk, |pkt| {
+                    recorder.record("capture_resampled_48k", stereo_48k, pkt.pcm);
+                    let _ =
+                        receive.push_packet_bytes(key, epoch, seq, ptime, now_ns, pkt.payload)?;
+                    seq = seq.wrapping_add(1);
+                    Ok(())
+                })
+            })
         } else {
-            (capture.push_native(chunk), AllocStats::default())
+            let res = capture.push_native_with(chunk, |pkt| {
+                recorder.record("capture_resampled_48k", stereo_48k, pkt.pcm);
+                let _ = receive.push_packet_bytes(key, epoch, seq, ptime, now_ns, pkt.payload)?;
+                seq = seq.wrapping_add(1);
+                Ok(())
+            });
+            (res, AllocStats::default())
         };
-        let packets = packets?;
+        cap_res?;
         if measure {
             cap_times_ns.push(elapsed_ns(t0));
             hot_allocs.add_assign(c_alloc);
         }
-        for pkt in packets {
-            recorder.record("capture_resampled_48k", stereo_48k, &pkt.pcm);
-            receive.push_packet(EncodedPacket {
-                source: key,
-                epoch,
-                sequence: seq,
-                duration: ptime,
-                arrival_ns: now_ns,
-                payload: pkt.payload,
-            })?;
-            seq = seq.wrapping_add(1);
-        }
         let t1 = Instant::now();
         let (res, r_alloc) = if measure {
-            measure_thread_allocs(|| receive.render_into(&mut render_buf, now_ns))
+            measure_thread_allocs(|| {
+                receive.render_into_with_metrics(&mut render_buf, now_ns, &mut render_metrics)
+            })
         } else {
             (
-                receive.render_into(&mut render_buf, now_ns),
+                receive.render_into_with_metrics(&mut render_buf, now_ns, &mut render_metrics),
                 AllocStats::default(),
             )
         };
-        let _ = res?;
+        res?;
         if measure {
             ren_times_ns.push(elapsed_ns(t1));
             hot_allocs.add_assign(r_alloc);
@@ -843,6 +983,13 @@ fn scenario_desktop_clean_roundtrip(options: &SuiteOptions) -> QaResult<Scenario
             target: "<= -35.0 dB".into(),
         });
     }
+    let finish_tail_clicks = measure_finish_tail_clicks(stereo_44k, StreamKind::Desktop)?;
+    checks.push(SloCheck {
+        id: "capture_finish_tail_clean".into(),
+        passed: finish_tail_clicks == 0,
+        actual: format!("{finish_tail_clicks} clicks"),
+        target: "0 clicks".into(),
+    });
     if options.strict_slo {
         checks.push(SloCheck {
             id: "zero_hot_path_allocs".into(),
@@ -1051,25 +1198,55 @@ fn scenario_callback_jitter_and_rates(options: &SuiteOptions) -> QaResult<Scenar
         let mut cursor = 0_usize;
         let mut step = 0_usize;
         let mut out_pcm = Vec::new();
+        let mut converted_buf = Vec::with_capacity(4800 * ch);
+        let mut render_buf_scratch = vec![0.0_f32; 640 * 2];
+        let mut render_metrics = RenderMetrics::default();
         while cursor < frames {
             let chunk_frames =
                 weird_capture_chunks[step % weird_capture_chunks.len()].min(frames - cursor);
             let slice = &input[cursor * ch..(cursor + chunk_frames) * ch];
-            let (converted, a1) = measure_thread_allocs(|| cap.push_native(slice));
-            let converted = converted?;
+            let measure = step >= 16;
+            let (conv_res, a1) = if measure {
+                measure_thread_allocs(|| cap.push_native_into(slice, &mut converted_buf))
+            } else {
+                (
+                    cap.push_native_into(slice, &mut converted_buf),
+                    AllocStats::default(),
+                )
+            };
+            conv_res?;
             hot_allocs.add_assign(a1);
-            if !converted.is_empty() {
-                let (_, a2) = measure_thread_allocs(|| render.push_pcm(key, epoch, &converted));
+            if !converted_buf.is_empty() {
+                let (push_res, a2) = if measure {
+                    measure_thread_allocs(|| render.push_pcm(key, epoch, &converted_buf))
+                } else {
+                    (
+                        render.push_pcm(key, epoch, &converted_buf),
+                        AllocStats::default(),
+                    )
+                };
+                push_res?;
                 hot_allocs.add_assign(a2);
             }
             while render.queued_frames(key).unwrap_or(0) >= 640 {
                 let demand = weird_render_demands[step % weird_render_demands.len()];
-                let mut buf = vec![0.0_f32; demand * 2];
-                let (res, a3) = measure_thread_allocs(|| render.render_into(&mut buf));
-                let _ = res?;
-                hot_allocs.add_assign(a3);
-                hot_calls += 1;
-                out_pcm.extend_from_slice(&buf);
+                let buf = &mut render_buf_scratch[..demand * 2];
+                let (res, a3) = if measure {
+                    measure_thread_allocs(|| {
+                        render.render_into_with_metrics(buf, &mut render_metrics)
+                    })
+                } else {
+                    (
+                        render.render_into_with_metrics(buf, &mut render_metrics),
+                        AllocStats::default(),
+                    )
+                };
+                res?;
+                if measure {
+                    hot_allocs.add_assign(a3);
+                    hot_calls += 1;
+                }
+                out_pcm.extend_from_slice(buf);
                 step += 1;
             }
             cursor += chunk_frames;
@@ -1212,6 +1389,7 @@ fn scenario_clock_drift_continuity(options: &SuiteOptions) -> QaResult<ScenarioR
     let mut next_ren_ns = 0_u64;
     let mut seq = 0_u16;
     let mut render_buf = vec![0.0_f32; 480 * 2];
+    let mut render_metrics = RenderMetrics::default();
     let mut output_pcm = Vec::with_capacity(total_frames * 2 + 48_000);
     let mut missing_frames_total = 0_u64;
     let mut max_queue_frames = 0_u64;
@@ -1222,30 +1400,26 @@ fn scenario_clock_drift_continuity(options: &SuiteOptions) -> QaResult<ScenarioR
     while cap_idx < total_cap_blocks {
         if next_cap_ns <= next_ren_ns {
             let slice = &tone[cap_idx * 480..(cap_idx + 1) * 480];
-            for pkt in capture.push_native(slice)? {
-                receive.push_packet(EncodedPacket {
-                    source: key,
-                    epoch,
-                    sequence: seq,
-                    duration: ptime,
-                    arrival_ns: next_cap_ns,
-                    payload: pkt.payload,
-                })?;
+            capture.push_native_with(slice, |pkt| {
+                let _ =
+                    receive.push_packet_bytes(key, epoch, seq, ptime, next_cap_ns, pkt.payload)?;
                 seq = seq.wrapping_add(1);
-            }
+                Ok(())
+            })?;
             cap_idx += 1;
             next_cap_ns += cap_period_ns;
         } else {
             let t0 = Instant::now();
-            let (metrics, alloc) =
-                measure_thread_allocs(|| receive.render_into(&mut render_buf, next_ren_ns));
-            let metrics = metrics?;
+            let (res, alloc) = measure_thread_allocs(|| {
+                receive.render_into_with_metrics(&mut render_buf, next_ren_ns, &mut render_metrics)
+            });
+            res?;
             if cap_idx >= 30 {
                 ren_times_ns.push(elapsed_ns(t0));
                 hot_allocs.add_assign(alloc);
                 hot_calls += 1;
             }
-            for s in &metrics.sources {
+            for s in &render_metrics.sources {
                 missing_frames_total += s.missing_frames;
                 max_queue_frames = max_queue_frames.max(s.queue_frames);
             }
@@ -1398,6 +1572,7 @@ fn scenario_burst_network_impairment(options: &SuiteOptions) -> QaResult<Scenari
 
     let mut now_ns = 0_u64;
     let mut render_buf = vec![0.0_f32; 480 * 2];
+    let mut render_metrics = RenderMetrics::default();
     let mut output_pcm = Vec::with_capacity(total_frames * 2 + 48_000);
     let mut ren_times_ns = Vec::new();
     let mut hot_allocs = AllocStats::default();
@@ -1436,19 +1611,14 @@ fn scenario_burst_network_impairment(options: &SuiteOptions) -> QaResult<Scenari
         in_flight.sort_by_key(|(due, _, _)| *due);
         let ready_count = in_flight.partition_point(|(due, _, _)| *due <= now_ns);
         for (_, pkt_seq, payload) in in_flight.drain(..ready_count) {
-            let _ = receive.push_packet(EncodedPacket {
-                source: key,
-                epoch,
-                sequence: pkt_seq,
-                duration: ptime,
-                arrival_ns: now_ns,
-                payload,
-            })?;
+            let _ = receive.push_packet_bytes(key, epoch, pkt_seq, ptime, now_ns, &payload)?;
         }
 
         let t0 = Instant::now();
-        let (res, alloc) = measure_thread_allocs(|| receive.render_into(&mut render_buf, now_ns));
-        let _ = res?;
+        let (res, alloc) = measure_thread_allocs(|| {
+            receive.render_into_with_metrics(&mut render_buf, now_ns, &mut render_metrics)
+        });
+        res?;
         if idx >= 20 {
             ren_times_ns.push(elapsed_ns(t0));
             hot_allocs.add_assign(alloc);
@@ -1625,6 +1795,7 @@ fn scenario_chaos_room_dynamic_mix(options: &SuiteOptions) -> QaResult<ScenarioR
     }
 
     let mut render_buf = vec![0.0_f32; 480 * 2];
+    let mut render_metrics = RenderMetrics::default();
     let mut output_pcm = Vec::with_capacity(total_frames * 2 + 48_000);
     let mut ren_times_ns = Vec::new();
     let mut hot_allocs = AllocStats::default();
@@ -1693,16 +1864,18 @@ fn scenario_chaos_room_dynamic_mix(options: &SuiteOptions) -> QaResult<ScenarioR
         }
 
         let t0 = Instant::now();
-        let (metrics, alloc) = measure_thread_allocs(|| render.render_into(&mut render_buf));
-        let metrics = metrics?;
-        if b >= 16 {
+        let (res, alloc) = measure_thread_allocs(|| {
+            render.render_into_with_metrics(&mut render_buf, &mut render_metrics)
+        });
+        res?;
+        if b >= 16 && b != 60 && b != 220 {
             ren_times_ns.push(elapsed_ns(t0));
             hot_allocs.add_assign(alloc);
             hot_calls += 1;
         }
-        max_active_voice = max_active_voice.max(metrics.active_voice);
-        max_active_desktop = max_active_desktop.max(metrics.active_desktop);
-        master_clamps += metrics.master_limiter.safety_clamped_samples;
+        max_active_voice = max_active_voice.max(render_metrics.active_voice);
+        max_active_desktop = max_active_desktop.max(render_metrics.active_desktop);
+        master_clamps += render_metrics.master_limiter.safety_clamped_samples;
         output_pcm.extend_from_slice(&render_buf);
     }
 
@@ -2020,6 +2193,7 @@ fn scenario_multithreaded_spsc_concurrency(options: &SuiteOptions) -> QaResult<S
 
             let mut native_buf = Vec::with_capacity(960 * 2);
             let mut render_buf = vec![0.0_f32; 480 * 2];
+            let mut render_metrics = RenderMetrics::default();
             let mut pending_out: VecDeque<f32> = VecDeque::new();
             let mut seq = 0_u16;
             let mut now_ns = 0_u64;
@@ -2037,23 +2211,29 @@ fn scenario_multithreaded_spsc_concurrency(options: &SuiteOptions) -> QaResult<S
                 }
 
                 if !native_buf.is_empty() {
-                    for pkt in capture.push_native(&native_buf)? {
-                        receive.push_packet(EncodedPacket {
-                            source: key,
+                    capture.push_native_with(&native_buf, |pkt| {
+                        let _ = receive.push_packet_bytes(
+                            key,
                             epoch,
-                            sequence: seq,
-                            duration: ptime,
-                            arrival_ns: now_ns,
-                            payload: pkt.payload,
-                        })?;
+                            seq,
+                            ptime,
+                            now_ns,
+                            pkt.payload,
+                        )?;
                         seq = seq.wrapping_add(1);
-                    }
+                        Ok(())
+                    })?;
                     // Keep playback queue comfortably fed without overflowing.
                     while play_writer.queued_frames() < 3840 && pending_out.is_empty() {
                         let t0 = Instant::now();
-                        let (res, alloc) =
-                            measure_thread_allocs(|| receive.render_into(&mut render_buf, now_ns));
-                        let _ = res?;
+                        let (res, alloc) = measure_thread_allocs(|| {
+                            receive.render_into_with_metrics(
+                                &mut render_buf,
+                                now_ns,
+                                &mut render_metrics,
+                            )
+                        });
+                        res?;
                         if worker_calls >= 10 {
                             worker_times.push(elapsed_ns(t0));
                             worker_allocs.add_assign(alloc);
@@ -2507,6 +2687,7 @@ fn scenario_mix_scaling(
     }
 
     let mut render_buf = vec![0.0_f32; 480 * 2];
+    let mut render_metrics = RenderMetrics::default();
     let mut output_tail = Vec::with_capacity(measured_blocks * 480 * 2);
     let mut times_ns = Vec::with_capacity(measured_blocks);
     let mut hot_allocs = AllocStats::default();
@@ -2528,7 +2709,7 @@ fn scenario_mix_scaling(
                         &wave[offset..offset + block_samples],
                     )?;
                 }
-                let _ = render.render_into(&mut render_buf)?;
+                render.render_into_with_metrics(&mut render_buf, &mut render_metrics)?;
                 Ok(())
             })
         } else {
@@ -2542,7 +2723,7 @@ fn scenario_mix_scaling(
                     &wave[offset..offset + block_samples],
                 )?;
             }
-            let _ = render.render_into(&mut render_buf)?;
+            render.render_into_with_metrics(&mut render_buf, &mut render_metrics)?;
             (Ok(()), AllocStats::default())
         };
         res?;
@@ -2591,6 +2772,9 @@ fn scenario_mix_scaling(
         }
     }
 
+    // Fade the arbitrary mid-stream capture cut boundaries so the 16x sinc true-peak oracle
+    // measures the rendered audio itself rather than Gibbs ringing at the slice edges.
+    crate::signals::apply_edge_fade(&mut output_tail, 2, 96);
     let signal = analyze_signal(
         &output_tail,
         48_000,

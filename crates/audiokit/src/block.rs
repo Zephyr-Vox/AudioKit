@@ -100,6 +100,7 @@ pub enum TimestampQuality {
 
 /// Time of a block's first sample, in its own sample clock and the host monotonic clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawClockTimestamp")]
 pub struct ClockTimestamp {
     /// Domain of the sample cursor and its mapping to host monotonic time.
     pub domain: ClockDomain,
@@ -113,15 +114,48 @@ pub struct ClockTimestamp {
     pub uncertainty_ns: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClockTimestamp {
+    domain: ClockDomain,
+    sample_position: u64,
+    monotonic_ns: Option<u64>,
+    quality: TimestampQuality,
+    uncertainty_ns: Option<u64>,
+}
+
+impl TryFrom<RawClockTimestamp> for ClockTimestamp {
+    type Error = AudioError;
+    fn try_from(raw: RawClockTimestamp) -> Result<Self, Self::Error> {
+        Self {
+            domain: raw.domain,
+            sample_position: raw.sample_position,
+            monotonic_ns: raw.monotonic_ns,
+            quality: raw.quality,
+            uncertainty_ns: raw.uncertainty_ns,
+        }
+        .validate()
+    }
+}
+
 impl ClockTimestamp {
-    /// Rejects a claimed measurement without a timestamp, or an unavailable mapping with one.
+    /// Rejects a measured/estimated mapping without a timestamp, or an unavailable mapping with one.
     pub fn validate(self) -> AudioResult<Self> {
-        if (self.quality == TimestampQuality::Measured && self.monotonic_ns.is_none())
-            || (self.quality == TimestampQuality::Unavailable && self.monotonic_ns.is_some())
-        {
-            return Err(AudioError::InvalidConfig(
-                "timestamp quality disagrees with its monotonic mapping".into(),
-            ));
+        match self.quality {
+            TimestampQuality::Measured | TimestampQuality::Estimated => {
+                if self.monotonic_ns.is_none() {
+                    return Err(AudioError::InvalidConfig(
+                        "measured or estimated timestamp requires monotonic_ns".into(),
+                    ));
+                }
+            }
+            TimestampQuality::Unavailable => {
+                if self.monotonic_ns.is_some() || self.uncertainty_ns.is_some() {
+                    return Err(AudioError::InvalidConfig(
+                        "unavailable timestamp cannot carry monotonic_ns or uncertainty_ns".into(),
+                    ));
+                }
+            }
         }
         Ok(self)
     }

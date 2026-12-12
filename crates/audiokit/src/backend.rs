@@ -17,6 +17,13 @@ pub trait AudioEncoder: Send {
     fn encode_into(&mut self, pcm: &[f32], output: &mut [u8]) -> AudioResult<usize>;
     /// Returns algorithmic lookahead in the encoder's PCM sample clock, or None if unknown.
     fn lookahead(&self) -> Option<SampleFrames>;
+    /// Optional live bitrate update in bits per second for congestion control without resetting
+    /// codec prediction state.
+    fn set_target_bitrate_bps(&mut self, _bits_per_second: u32) -> AudioResult<()> {
+        Err(crate::AudioError::Unsupported(
+            "encoder does not support live bitrate updates".into(),
+        ))
+    }
 }
 
 /// One decoder-state advancement. FEC does not consume the following normal packet slot.

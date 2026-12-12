@@ -53,9 +53,14 @@ impl Default for RenderGraphConfig {
             resampler: ResamplerConfig::default(),
             source_limiter: LimiterConfig {
                 ceiling_dbfs: -3.0,
+                lookahead_ms: 1.5,
+                attack_ms: 0.5,
                 ..Default::default()
             },
-            master_limiter: LimiterConfig::default(),
+            master_limiter: LimiterConfig {
+                lookahead_ms: 2.0,
+                ..Default::default()
+            },
             normalization_smoothing_ms: 5.0,
             max_source_clock_correction_ppm: 500,
         }
@@ -67,6 +72,8 @@ impl RenderGraphConfig {
         if !(1..=128).contains(&self.max_sources)
             || !(40..=500).contains(&self.max_source_queue_ms)
             || !(1..=60).contains(&self.max_render_ms)
+            || self.max_source_queue_ms < self.max_render_ms
+            || u64::from(self.format.sample_rate_hz()) * u64::from(self.max_render_ms) < 1000
             || !self.normalization_smoothing_ms.is_finite()
             || !(0.1..=100.0).contains(&self.normalization_smoothing_ms)
             || self.max_source_clock_correction_ppm > 1000
@@ -176,7 +183,7 @@ fn elapsed_ns(start: std::time::Instant) -> u64 {
 }
 
 /// One render call's common cursor and stage measurements.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RenderMetrics {
     /// First rendered frame's device-clock cursor.
     pub sample_position: u64,
@@ -200,10 +207,87 @@ pub struct RenderMetrics {
     pub sources: Vec<SourceRenderMetrics>,
 }
 
+/// Compact exact-capacity ring buffer with slice-copy bulk push/pop (zero power-of-two bloat).
+struct SampleRing {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+}
+
+impl SampleRing {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: vec![0.0; capacity],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn reserve_additional(&mut self, additional: usize) {
+        let needed = self.len + additional;
+        if needed <= self.buf.len() {
+            return;
+        }
+        let new_cap = needed.max(self.buf.len().saturating_mul(2));
+        let mut next = vec![0.0; new_cap];
+        let cap = self.buf.len();
+        if cap > 0 && self.len > 0 {
+            let first = self.len.min(cap - self.head);
+            next[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+            let rest = self.len - first;
+            if rest > 0 {
+                next[first..self.len].copy_from_slice(&self.buf[..rest]);
+            }
+        }
+        self.buf = next;
+        self.head = 0;
+    }
+
+    #[inline]
+    fn push_slice(&mut self, data: &[f32]) {
+        if data.is_empty() {
+            return;
+        }
+        self.reserve_additional(data.len());
+        let cap = self.buf.len();
+        let tail = (self.head + self.len) % cap;
+        let first = data.len().min(cap - tail);
+        self.buf[tail..tail + first].copy_from_slice(&data[..first]);
+        let rest = data.len() - first;
+        if rest > 0 {
+            self.buf[..rest].copy_from_slice(&data[first..]);
+        }
+        self.len += data.len();
+    }
+
+    #[inline]
+    fn pop_into(&mut self, dst: &mut [f32]) -> usize {
+        let count = self.len.min(dst.len());
+        if count == 0 {
+            return 0;
+        }
+        let cap = self.buf.len();
+        let first = count.min(cap - self.head);
+        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+        let rest = count - first;
+        if rest > 0 {
+            dst[first..count].copy_from_slice(&self.buf[..rest]);
+        }
+        self.head = (self.head + count) % cap;
+        self.len -= count;
+        count
+    }
+}
+
 struct Source {
     registration: SourceRegistration,
     converter: ContinuousResampler,
-    fifo: VecDeque<f32>,
+    fifo: SampleRing,
     activity: ActivityDetector,
     gain: SourceGainSmoother,
     target_gain: f32,
@@ -211,7 +295,8 @@ struct Source {
     started: bool,
     finished: bool,
     rate_fifo: VecDeque<f32>,
-    corrector: PcmClockDriftCorrector,
+    rate_shape: ResampleBlockFormat,
+    corrector: Option<PcmClockDriftCorrector>,
     quantum_samples: usize,
     clock_ppm: i32,
     rate_eof_padding_frames: u64,
@@ -230,6 +315,13 @@ pub struct RenderGraph {
     state: GraphState,
     drain_remaining: u64,
     execution_profiling: bool,
+    detailed_signal_analysis: bool,
+    voice_bus: Vec<f32>,
+    desktop_bus: Vec<f32>,
+    other_bus: Vec<f32>,
+    source_pcm_scratch: Vec<f32>,
+    resample_scratch: Vec<f32>,
+    rate_quantum_scratch: Vec<f32>,
 }
 fn processing(error: impl std::fmt::Display) -> AudioError {
     AudioError::Processing(error.to_string())
@@ -244,6 +336,14 @@ impl RenderGraph {
             config.master_limiter,
         )
         .map_err(processing)?;
+        let max_render_frames = ((u64::from(config.format.sample_rate_hz())
+            * u64::from(config.max_render_ms))
+            / 1000) as usize;
+        let max_bus_samples =
+            max_render_frames.saturating_mul(usize::from(config.format.channels()));
+        let max_source_scratch = max_bus_samples.max(max_render_frames.saturating_mul(2));
+        let max_quantum_samples =
+            (config.format.sample_rate_hz() as usize / 100 + 1).saturating_mul(2);
         Ok(Self {
             config,
             sources: BTreeMap::new(),
@@ -256,6 +356,13 @@ impl RenderGraph {
             state: GraphState::Running,
             drain_remaining: 0,
             execution_profiling: false,
+            detailed_signal_analysis: false,
+            voice_bus: vec![0.0; max_bus_samples],
+            desktop_bus: vec![0.0; max_bus_samples],
+            other_bus: vec![0.0; max_bus_samples],
+            source_pcm_scratch: vec![0.0; max_source_scratch],
+            resample_scratch: Vec::with_capacity(max_quantum_samples * 14),
+            rate_quantum_scratch: Vec::with_capacity(max_quantum_samples),
         })
     }
     /// Returns the validated shared policy, including both limiter delays.
@@ -266,6 +373,18 @@ impl RenderGraph {
     /// Changing this observation policy does not reset histories or alter PCM.
     pub fn set_execution_profiling(&mut self, enabled: bool) {
         self.execution_profiling = enabled;
+    }
+    /// Enables full 4x oversampled true-peak measurement on pre/post master diagnostics.
+    ///
+    /// Disabled by default so production render paths avoid running two extra 128-tap `f64`
+    /// diagnostic FIR filters on every block while retaining exact sample-peak, RMS, and
+    /// discontinuity metrics. Master true-peak protection itself is unaffected.
+    pub fn set_detailed_signal_analysis(&mut self, enabled: bool) {
+        self.detailed_signal_analysis = enabled;
+    }
+    /// Returns whether full 4x oversampled pre/post master signal diagnostics are enabled.
+    pub const fn detailed_signal_analysis(&self) -> bool {
+        self.detailed_signal_analysis
     }
     /// Returns the cursor advanced exclusively by actual render demand.
     pub fn sample_position(&self) -> u64 {
@@ -305,6 +424,13 @@ impl RenderGraph {
             registration.format.layout(),
         )?;
         let shape = ResampleBlockFormat::new(resampled.sample_rate_hz(), resampled.channels(), 10)?;
+        // Exact-sized ring covers max render demand + 10 ms jitter cushion with zero power-of-two
+        // bloat; `rate_fifo` and `corrector` stay unallocated until nonzero clock drift occurs.
+        let max_render_frames = ((u64::from(self.config.format.sample_rate_hz())
+            * u64::from(self.config.max_render_ms))
+            / 1000) as usize;
+        let fifo_frames = max_render_frames.saturating_add(shape.frame_samples);
+        let fifo_capacity = fifo_frames * usize::from(registration.format.channels());
         Ok(Source {
             registration,
             converter: ContinuousResampler::new(
@@ -313,11 +439,11 @@ impl RenderGraph {
                 10,
                 self.config.resampler,
             )?,
-            fifo: VecDeque::new(),
+            fifo: SampleRing::with_capacity(fifo_capacity),
             activity: ActivityDetector::new(self.config.activity)?,
             gain: SourceGainSmoother::default(),
             target_gain: 1.0,
-            limiter: MasterLimiter::new(
+            limiter: MasterLimiter::new_sample_peak(
                 self.config.format.sample_rate_hz(),
                 registration.format.channels(),
                 self.config.source_limiter,
@@ -326,10 +452,8 @@ impl RenderGraph {
             started: false,
             finished: false,
             rate_fifo: VecDeque::new(),
-            corrector: PcmClockDriftCorrector::new(
-                shape,
-                self.config.max_source_clock_correction_ppm,
-            )?,
+            rate_shape: shape,
+            corrector: None,
             quantum_samples: shape.interleaved_samples(),
             clock_ppm: 0,
             rate_eof_padding_frames: 0,
@@ -415,6 +539,12 @@ impl RenderGraph {
                 "source clock correction exceeds cap".into(),
             ));
         }
+        if ppm != 0 && source.corrector.is_none() {
+            source.corrector = Some(PcmClockDriftCorrector::new(
+                source.rate_shape,
+                self.config.max_source_clock_correction_ppm,
+            )?);
+        }
         source.clock_ppm = ppm;
         Ok(())
     }
@@ -461,32 +591,135 @@ impl RenderGraph {
                 "source PCM FIFO capacity".into(),
             ));
         }
-        let converted = source.converter.push(pcm)?;
-        source.rate_fifo.extend(converted);
-        Self::release_rate_quanta(source)?;
+        self.resample_scratch.clear();
+        source
+            .converter
+            .push_into(pcm, &mut self.resample_scratch)?;
+        Self::push_rate_samples(
+            source,
+            &self.resample_scratch,
+            &mut self.rate_quantum_scratch,
+            self.config.max_source_clock_correction_ppm,
+        )?;
         Ok(())
     }
-    fn release_rate_quanta(source: &mut Source) -> AudioResult<()> {
+    fn push_rate_samples(
+        source: &mut Source,
+        mut input: &[f32],
+        scratch: &mut Vec<f32>,
+        max_ppm: u16,
+    ) -> AudioResult<()> {
+        // Zero-delay passthrough when clock correction is inactive and no prior rate remainder
+        // is staged: eliminates 10 ms quantum staging latency and Slip copy overhead at 0 ppm.
+        if source.clock_ppm == 0 && source.rate_fifo.is_empty() {
+            source.fifo.push_slice(input);
+            return Ok(());
+        }
+        let quantum = source.quantum_samples;
+        if !source.rate_fifo.is_empty() {
+            let needed = quantum.saturating_sub(source.rate_fifo.len());
+            if input.len() < needed {
+                source.rate_fifo.extend(input.iter().copied());
+                return Ok(());
+            }
+            let (prefix, rest) = input.split_at(needed);
+            scratch.clear();
+            if scratch.capacity() < quantum {
+                scratch.reserve(quantum - scratch.len());
+            }
+            while let Some(sample) = source.rate_fifo.pop_front() {
+                scratch.push(sample);
+            }
+            scratch.extend_from_slice(prefix);
+            let corrector = match source.corrector.as_mut() {
+                Some(c) => c,
+                None => source
+                    .corrector
+                    .insert(PcmClockDriftCorrector::new(source.rate_shape, max_ppm)?),
+            };
+            let corrected = corrector.process_f32_ref(scratch, source.clock_ppm)?;
+            source.fifo.push_slice(corrected);
+            input = rest;
+            // If clock correction returned to 0 ppm and the staged remainder is now flushed,
+            // forward the rest directly without staging another quantum.
+            if source.clock_ppm == 0 {
+                source.fifo.push_slice(input);
+                return Ok(());
+            }
+        }
+        let corrector = match source.corrector.as_mut() {
+            Some(c) => c,
+            None => source
+                .corrector
+                .insert(PcmClockDriftCorrector::new(source.rate_shape, max_ppm)?),
+        };
+        while input.len() >= quantum {
+            let (block, rest) = input.split_at(quantum);
+            let corrected = corrector.process_f32_ref(block, source.clock_ppm)?;
+            source.fifo.push_slice(corrected);
+            input = rest;
+        }
+        if !input.is_empty() {
+            source.rate_fifo.extend(input.iter().copied());
+        }
+        Ok(())
+    }
+    fn release_rate_quanta(
+        source: &mut Source,
+        scratch: &mut Vec<f32>,
+        max_ppm: u16,
+    ) -> AudioResult<()> {
+        if source.rate_fifo.len() < source.quantum_samples {
+            return Ok(());
+        }
+        let corrector = match source.corrector.as_mut() {
+            Some(c) => c,
+            None => source
+                .corrector
+                .insert(PcmClockDriftCorrector::new(source.rate_shape, max_ppm)?),
+        };
         while source.rate_fifo.len() >= source.quantum_samples {
-            let quantum = source
-                .rate_fifo
-                .drain(..source.quantum_samples)
-                .collect::<Vec<_>>();
-            let corrected = source.corrector.process_f32(&quantum, source.clock_ppm)?;
-            source.fifo.extend(corrected);
+            scratch.clear();
+            if scratch.capacity() < source.quantum_samples {
+                scratch.reserve(source.quantum_samples - scratch.len());
+            }
+            for _ in 0..source.quantum_samples {
+                scratch.push(source.rate_fifo.pop_front().expect("complete rate quantum"));
+            }
+            let corrected = corrector.process_f32_ref(scratch, source.clock_ppm)?;
+            source.fifo.push_slice(corrected);
         }
         Ok(())
     }
     /// Services a bounded exact device demand on the common sample cursor; missing source PCM is zero.
     /// Speech/media power normalization is separate, and correlated peaks remain limiter-protected.
     pub fn render_into(&mut self, output: &mut [f32]) -> AudioResult<RenderMetrics> {
-        self.render_demand(output, false)
+        let mut metrics = RenderMetrics::default();
+        self.render_into_with_metrics(output, &mut metrics)?;
+        Ok(metrics)
     }
-    pub(super) fn render_demand(
+    /// Services a bounded exact device demand into `output`, reusing `metrics_out` buffers so the
+    /// steady-state render path performs zero heap allocations.
+    pub fn render_into_with_metrics(
+        &mut self,
+        output: &mut [f32],
+        metrics_out: &mut RenderMetrics,
+    ) -> AudioResult<()> {
+        self.render_demand_into(output, false, metrics_out)?;
+        if self.state == GraphState::Draining {
+            self.drain_remaining = self.drain_remaining.saturating_sub(metrics_out.frames);
+            if self.drain_remaining == 0 {
+                self.state = GraphState::Stopped;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn render_demand_into(
         &mut self,
         output: &mut [f32],
         eof: bool,
-    ) -> AudioResult<RenderMetrics> {
+        metrics_out: &mut RenderMetrics,
+    ) -> AudioResult<()> {
         let started = std::time::Instant::now();
         if self.state == GraphState::Stopped {
             return Err(AudioError::Cancelled);
@@ -505,25 +738,42 @@ impl RenderGraph {
             .cursor
             .checked_add(frames)
             .ok_or_else(|| AudioError::ResourceExhausted("render cursor overflow".into()))?;
-        let mut voice = vec![0.0; output.len()];
-        let mut desktop = vec![0.0; output.len()];
-        let mut other = vec![0.0; output.len()];
+        let out_len = output.len();
+        if self.voice_bus.len() < out_len {
+            self.voice_bus.resize(out_len, 0.0);
+            self.desktop_bus.resize(out_len, 0.0);
+            self.other_bus.resize(out_len, 0.0);
+        }
+        let voice = &mut self.voice_bus[..out_len];
+        let desktop = &mut self.desktop_bus[..out_len];
+        let other = &mut self.other_bus[..out_len];
+        voice.fill(0.0);
+        desktop.fill(0.0);
+        other.fill(0.0);
+
         let mut active_voice = 0;
         let mut active_desktop = 0;
-        let mut metrics = Vec::with_capacity(self.sources.len());
+        metrics_out.sources.clear();
+        if metrics_out.sources.capacity() < self.sources.len() {
+            metrics_out
+                .sources
+                .reserve(self.sources.len() - metrics_out.sources.len());
+        }
         let mut profile = self
             .execution_profiling
             .then(RenderExecutionProfile::default);
+        let pcm_scratch = &mut self.source_pcm_scratch;
         for source in self.sources.values_mut() {
             let source_started = self.execution_profiling.then(std::time::Instant::now);
             let queue_started = self.execution_profiling.then(std::time::Instant::now);
             let source_channels = source.registration.format.channels();
             let source_samples = frames as usize * usize::from(source_channels);
-            let available = source.fifo.len().min(source_samples);
-            let mut pcm = vec![0.0; source_samples];
-            for sample in &mut pcm[..available] {
-                *sample = source.fifo.pop_front().expect("available source PCM");
+            if pcm_scratch.len() < source_samples {
+                pcm_scratch.resize(source_samples, 0.0);
             }
+            let pcm = &mut pcm_scratch[..source_samples];
+            let available = source.fifo.pop_into(pcm);
+            pcm[available..].fill(0.0);
             if let (Some(p), Some(start)) = (&mut profile, queue_started) {
                 p.source_stages.queue_read_ns = p
                     .source_stages
@@ -534,7 +784,7 @@ impl RenderGraph {
             source
                 .gain
                 .apply_interleaved(
-                    &mut pcm,
+                    pcm,
                     source_channels,
                     self.config.format.sample_rate_hz(),
                     source.target_gain,
@@ -546,7 +796,7 @@ impl RenderGraph {
             }
             let activity_started = self.execution_profiling.then(std::time::Instant::now);
             let active = source.activity.observe(
-                &pcm,
+                pcm,
                 source_channels,
                 self.config.format.sample_rate_hz(),
             )? && (source.target_gain > 0.0 || source.gain.current_gain() > 0.0);
@@ -557,22 +807,32 @@ impl RenderGraph {
                     .saturating_add(elapsed_ns(start));
             }
             let limiter_started = self.execution_profiling.then(std::time::Instant::now);
-            let (limited, limiter) = source
+            let limiter = source
                 .limiter
-                .process_interleaved(&pcm)
+                .process_interleaved_in_place(pcm)
                 .map_err(processing)?;
             if let (Some(p), Some(start)) = (&mut profile, limiter_started) {
                 p.source_stages.limiter_ns =
                     p.source_stages.limiter_ns.saturating_add(elapsed_ns(start));
             }
             let channel_started = self.execution_profiling.then(std::time::Instant::now);
-            // Mono speech stays mono through gain/activity/protection. Expand only at the bus.
+            // Mono speech stays mono through gain/activity/protection. Expand directly into bus.
             let source_format = AudioFormat::new(
                 self.config.format.sample_rate_hz(),
                 source.registration.format.layout(),
             )?;
-            let limited =
-                crate::channel::map_channels(source_format, self.config.format, &limited)?;
+            let bus = match source.registration.kind {
+                StreamKind::Voice => {
+                    active_voice += usize::from(active);
+                    &mut *voice
+                }
+                StreamKind::Desktop => {
+                    active_desktop += usize::from(active);
+                    &mut *desktop
+                }
+                StreamKind::Other => &mut *other,
+            };
+            crate::channel::accumulate_mapped_into(source_format, self.config.format, pcm, bus)?;
             if let (Some(p), Some(start)) = (&mut profile, source_started) {
                 if let Some(channel_start) = channel_started {
                     p.source_stages.channel_map_ns = p
@@ -582,26 +842,8 @@ impl RenderGraph {
                 }
                 p.source_processing_ns = p.source_processing_ns.saturating_add(elapsed_ns(start));
             }
-            let mix_started = self.execution_profiling.then(std::time::Instant::now);
-            let bus = match source.registration.kind {
-                StreamKind::Voice => {
-                    active_voice += usize::from(active);
-                    &mut voice
-                }
-                StreamKind::Desktop => {
-                    active_desktop += usize::from(active);
-                    &mut desktop
-                }
-                StreamKind::Other => &mut other,
-            };
-            for (mixed, sample) in bus.iter_mut().zip(limited) {
-                *mixed += sample;
-            }
-            if let (Some(p), Some(start)) = (&mut profile, mix_started) {
-                p.mix_ns = p.mix_ns.saturating_add(elapsed_ns(start));
-            }
             let db = source.activity.envelope_dbfs();
-            metrics.push(SourceRenderMetrics {
+            metrics_out.sources.push(SourceRenderMetrics {
                 key: source.registration.key,
                 epoch: source.registration.epoch,
                 active,
@@ -630,7 +872,7 @@ impl RenderGraph {
         let voice_target = 1.0 / (active_voice.max(1) as f32).sqrt();
         let desktop_target = 1.0 / (active_desktop.max(1) as f32).sqrt();
         let channels = usize::from(self.config.format.channels());
-        for start in (0..output.len()).step_by(channels) {
+        for start in (0..out_len).step_by(channels) {
             self.voice_normalization += (voice_target - self.voice_normalization) * alpha;
             self.desktop_normalization += (desktop_target - self.desktop_normalization) * alpha;
             for index in start..start + channels {
@@ -643,72 +885,87 @@ impl RenderGraph {
             p.mix_ns = p.mix_ns.saturating_add(elapsed_ns(start));
         }
         let analysis_started = self.execution_profiling.then(std::time::Instant::now);
-        let pre_master = self
-            .pre
-            .observe_f32_frame(
+        let pre_master = if self.detailed_signal_analysis {
+            self.pre.observe_f32_frame(
                 output,
                 self.config.format.sample_rate_hz(),
                 self.config.format.channels(),
             )
-            .map_err(processing)?;
+        } else {
+            self.pre.observe_f32_frame_fast(
+                output,
+                self.config.format.sample_rate_hz(),
+                self.config.format.channels(),
+            )
+        }
+        .map_err(processing)?;
         if let (Some(p), Some(start)) = (&mut profile, analysis_started) {
             p.signal_analysis_ns = elapsed_ns(start);
         }
         let master_started = self.execution_profiling.then(std::time::Instant::now);
-        let (limited, master_limiter) = self
+        let master_limiter = self
             .master
-            .process_interleaved(output)
+            .process_interleaved_in_place(output)
             .map_err(processing)?;
-        output.copy_from_slice(&limited);
         if let (Some(p), Some(start)) = (&mut profile, master_started) {
             p.master_limiter_ns = elapsed_ns(start);
         }
         let analysis_started = self.execution_profiling.then(std::time::Instant::now);
-        let post_master = self
-            .post
-            .observe_f32_frame(
+        let post_master = if self.detailed_signal_analysis {
+            self.post.observe_f32_frame(
                 output,
                 self.config.format.sample_rate_hz(),
                 self.config.format.channels(),
             )
-            .map_err(processing)?;
+        } else {
+            self.post.observe_f32_frame_fast(
+                output,
+                self.config.format.sample_rate_hz(),
+                self.config.format.channels(),
+            )
+        }
+        .map_err(processing)?;
         if let (Some(p), Some(start)) = (&mut profile, analysis_started) {
             p.signal_analysis_ns = p.signal_analysis_ns.saturating_add(elapsed_ns(start));
         }
-        let result = RenderMetrics {
-            sample_position: self.cursor,
-            frames,
-            active_voice,
-            active_desktop,
-            pre_master,
-            post_master,
-            master_limiter,
-            execution_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
-            execution_profile: profile,
-            sources: metrics,
-        };
+        metrics_out.sample_position = self.cursor;
+        metrics_out.frames = frames;
+        metrics_out.active_voice = active_voice;
+        metrics_out.active_desktop = active_desktop;
+        metrics_out.pre_master = pre_master;
+        metrics_out.post_master = post_master;
+        metrics_out.master_limiter = master_limiter;
+        metrics_out.execution_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        metrics_out.execution_profile = profile;
         self.cursor = end;
-        Ok(result)
+        Ok(())
     }
     /// Begins an explicit finite drain: resampler tails plus source and master lookahead are retained.
     pub fn begin_drain(&mut self) -> AudioResult<()> {
         if self.state != GraphState::Running {
             return Ok(());
         }
+        let rate_scratch = &mut self.rate_quantum_scratch;
+        let max_ppm = self.config.max_source_clock_correction_ppm;
         for source in self.sources.values_mut() {
             let tail = source.converter.finish()?;
-            source.rate_fifo.extend(tail);
-            if !source.rate_fifo.is_empty() {
-                let remainder = source.rate_fifo.len() % source.quantum_samples;
-                if remainder != 0 {
-                    source.rate_eof_padding_frames += (source.quantum_samples - remainder) as u64
-                        / u64::from(source.registration.format.channels());
-                    source
-                        .rate_fifo
-                        .extend(std::iter::repeat_n(0.0, source.quantum_samples - remainder));
+            if source.clock_ppm == 0 && source.rate_fifo.is_empty() {
+                source.fifo.push_slice(&tail);
+            } else {
+                source.rate_fifo.extend(tail);
+                if !source.rate_fifo.is_empty() {
+                    let remainder = source.rate_fifo.len() % source.quantum_samples;
+                    if remainder != 0 {
+                        source.rate_eof_padding_frames += (source.quantum_samples - remainder)
+                            as u64
+                            / u64::from(source.registration.format.channels());
+                        source
+                            .rate_fifo
+                            .extend(std::iter::repeat_n(0.0, source.quantum_samples - remainder));
+                    }
                 }
+                Self::release_rate_quanta(source, rate_scratch, max_ppm)?;
             }
-            Self::release_rate_quanta(source)?;
             source.finished = true;
         }
         let queued = self
@@ -754,10 +1011,6 @@ impl RenderGraph {
             .map_err(|_| AudioError::ResourceExhausted("drain overflow".into()))?
             * usize::from(self.config.format.channels());
         self.render_into(&mut output[..samples])?;
-        self.drain_remaining -= frames;
-        if self.drain_remaining == 0 {
-            self.state = GraphState::Stopped;
-        }
         Ok(frames)
     }
     /// Discards all source queues/DSP immediately and makes stop idempotent.

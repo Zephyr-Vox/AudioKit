@@ -25,6 +25,7 @@ pub struct ContinuousResampler {
     filter: PcmResampler,
     fifo: VecDeque<f32>,
     scratch: Vec<f32>,
+    max_ingress_samples: usize,
     accounting: ResampleAccounting,
     finished: bool,
 }
@@ -52,24 +53,35 @@ impl ContinuousResampler {
             delay_frames: filter.output_delay_frames(),
             ..Default::default()
         };
+        let passthrough = input.sample_rate_hz() == output.sample_rate_hz();
+        let block_samples = input_shape.interleaved_samples();
         Ok(Self {
             input,
             output,
             filter,
-            fifo: VecDeque::with_capacity(input_shape.interleaved_samples() * 2),
-            scratch: vec![0.0; input_shape.interleaved_samples()],
+            fifo: if passthrough {
+                VecDeque::new()
+            } else {
+                VecDeque::with_capacity(block_samples.saturating_mul(17))
+            },
+            scratch: if passthrough {
+                Vec::new()
+            } else {
+                vec![0.0; block_samples]
+            },
+            max_ingress_samples: block_samples.saturating_mul(16),
             accounting,
             finished: false,
         })
     }
-    /// Pushes at most 16 worker blocks of finite PCM and returns natural filter output.
-    /// Incomplete worker blocks remain in the FIFO; channel-frame remainders are rejected.
-    pub fn push(&mut self, pcm: &[f32]) -> AudioResult<Vec<f32>> {
+    /// Pushes at most 16 worker blocks of finite PCM and appends natural filter output into `out`
+    /// without heap allocation once `out` has sufficient capacity.
+    pub fn push_into(&mut self, pcm: &[f32], out: &mut Vec<f32>) -> AudioResult<()> {
         if self.finished {
             return Err(AudioError::Cancelled);
         }
         let frames = self.input.frames_in(pcm.len())?.get();
-        if pcm.len() > self.scratch.len() * 16 {
+        if pcm.len() > self.max_ingress_samples {
             return Err(AudioError::ResourceExhausted(
                 "resample ingress exceeds bounded work budget".into(),
             ));
@@ -84,22 +96,48 @@ impl ContinuousResampler {
             .ok_or_else(|| {
                 AudioError::ResourceExhausted("resample input cursor overflow".into())
             })?;
+        // Exact same-rate passthrough needs no FIFO framing, delay, or EOF padding.
+        if self.input.sample_rate_hz() == self.output.sample_rate_hz() {
+            self.accounting.input_frames = count;
+            self.accounting.output_frames = self.accounting.output_frames.saturating_add(frames);
+            out.extend_from_slice(pcm);
+            return Ok(());
+        }
         self.fifo.extend(pcm.iter().copied());
         self.accounting.input_frames = count;
-        let mut output = Vec::new();
+        let out_ch = u64::from(self.output.channels());
         while self.fifo.len() >= self.scratch.len() {
             for sample in &mut self.scratch {
                 *sample = self.fifo.pop_front().expect("complete block");
             }
-            output.extend(self.filter.process_f32(&self.scratch)?);
+            let before = out.len();
+            self.filter.process_f32_into(&self.scratch, out)?;
+            self.accounting.output_frames += (out.len() - before) as u64 / out_ch;
         }
-        self.accounting.output_frames += output.len() as u64 / u64::from(self.output.channels());
+        Ok(())
+    }
+
+    /// Pushes at most 16 worker blocks of finite PCM and returns natural filter output.
+    /// Incomplete worker blocks remain in the FIFO; channel-frame remainders are rejected.
+    pub fn push(&mut self, pcm: &[f32]) -> AudioResult<Vec<f32>> {
+        let mut output = Vec::new();
+        self.push_into(pcm, &mut output)?;
         Ok(output)
+    }
+
+    /// Returns `true` when input and output sample rates match (zero-delay passthrough).
+    pub const fn is_passthrough(&self) -> bool {
+        self.input.sample_rate_hz() == self.output.sample_rate_hz()
     }
     /// Drains filter history exactly once. Keeps ceil(input*ratio)+group-delay output frames.
     /// EOF padding is reported separately; subsequent calls return an empty tail.
     pub fn finish(&mut self) -> AudioResult<Vec<f32>> {
         if self.finished {
+            return Ok(Vec::new());
+        }
+        if self.input.sample_rate_hz() == self.output.sample_rate_hz() {
+            self.finished = true;
+            self.fifo.clear();
             return Ok(Vec::new());
         }
         let ratio_numerator =
@@ -127,9 +165,10 @@ impl ContinuousResampler {
                     0.0
                 };
             }
+            let block = self.filter.process_f32(&self.scratch)?;
             self.accounting.eof_padding_frames +=
                 (self.scratch.len() - available) as u64 / u64::from(self.input.channels());
-            output.extend(self.filter.process_f32(&self.scratch)?);
+            output.extend(block);
         }
         output.truncate(samples);
         self.accounting.output_frames += missing;

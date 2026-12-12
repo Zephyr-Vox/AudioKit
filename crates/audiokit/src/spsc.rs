@@ -10,10 +10,13 @@ use std::{
     },
 };
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct Storage<T: Copy> {
     slots: Box<[UnsafeCell<T>]>,
-    read: AtomicUsize,
-    write: AtomicUsize,
+    read: CachePadded<AtomicUsize>,
+    write: CachePadded<AtomicUsize>,
 }
 // SAFETY: construction returns exactly one non-Clone producer/consumer. Endpoints
 // are Send but !Sync, and mutation requires &mut. Release publishes initialized
@@ -47,8 +50,8 @@ pub fn bounded<T: Copy + Send>(
         slots: std::iter::repeat_with(|| UnsafeCell::new(initial))
             .take(capacity)
             .collect(),
-        read: AtomicUsize::new(0),
-        write: AtomicUsize::new(0),
+        read: CachePadded(AtomicUsize::new(0)),
+        write: CachePadded(AtomicUsize::new(0)),
     });
     Ok((
         Producer {
@@ -64,8 +67,8 @@ pub fn bounded<T: Copy + Send>(
 impl<T: Copy> Producer<T> {
     /// Attempts one bounded write. Full rings retain queued data and reject the new value.
     pub fn push(&mut self, value: T) -> bool {
-        let write = self.storage.write.load(Ordering::Relaxed);
-        let read = self.storage.read.load(Ordering::Acquire);
+        let write = self.storage.write.0.load(Ordering::Relaxed);
+        let read = self.storage.read.0.load(Ordering::Acquire);
         if write.wrapping_sub(read) >= self.storage.slots.len() {
             return false;
         }
@@ -76,6 +79,7 @@ impl<T: Copy> Producer<T> {
         }
         self.storage
             .write
+            .0
             .store(write.wrapping_add(1), Ordering::Release);
         true
     }
@@ -83,8 +87,9 @@ impl<T: Copy> Producer<T> {
     pub fn len(&self) -> usize {
         self.storage
             .write
+            .0
             .load(Ordering::Relaxed)
-            .wrapping_sub(self.storage.read.load(Ordering::Acquire))
+            .wrapping_sub(self.storage.read.0.load(Ordering::Acquire))
             .min(self.storage.slots.len())
     }
     /// Reports whether this producer's queue snapshot is empty.
@@ -99,8 +104,8 @@ impl<T: Copy> Producer<T> {
 impl<T: Copy> Consumer<T> {
     /// Copies one available value without allocation/waiting; empty returns None.
     pub fn pop(&mut self) -> Option<T> {
-        let read = self.storage.read.load(Ordering::Relaxed);
-        let write = self.storage.write.load(Ordering::Acquire);
+        let read = self.storage.read.0.load(Ordering::Relaxed);
+        let write = self.storage.write.0.load(Ordering::Acquire);
         if read == write {
             return None;
         }
@@ -109,6 +114,7 @@ impl<T: Copy> Consumer<T> {
         let value = unsafe { *self.storage.slots[read & (self.storage.slots.len() - 1)].get() };
         self.storage
             .read
+            .0
             .store(read.wrapping_add(1), Ordering::Release);
         Some(value)
     }
@@ -116,13 +122,18 @@ impl<T: Copy> Consumer<T> {
     pub fn len(&self) -> usize {
         self.storage
             .write
+            .0
             .load(Ordering::Acquire)
-            .wrapping_sub(self.storage.read.load(Ordering::Relaxed))
+            .wrapping_sub(self.storage.read.0.load(Ordering::Relaxed))
             .min(self.storage.slots.len())
     }
     /// Reports whether no value is currently available.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Returns the fixed ring capacity in values.
+    pub fn capacity(&self) -> usize {
+        self.storage.slots.len()
     }
 }
 
@@ -132,8 +143,8 @@ mod tests {
     #[test]
     fn capacity_and_cursor_wrap_are_exact() {
         let (mut p, mut c) = bounded(4, 0_u32).unwrap();
-        p.storage.read.store(usize::MAX - 1, Ordering::Relaxed);
-        p.storage.write.store(usize::MAX - 1, Ordering::Relaxed);
+        p.storage.read.0.store(usize::MAX - 1, Ordering::Relaxed);
+        p.storage.write.0.store(usize::MAX - 1, Ordering::Relaxed);
         for i in 0..4 {
             assert!(p.push(i));
         }

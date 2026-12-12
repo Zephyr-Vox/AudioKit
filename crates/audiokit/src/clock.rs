@@ -97,6 +97,7 @@ pub struct SampleRateEstimator {
     window_ns: u64,
     anchor: Option<(u64, u64)>,
     last: Option<(u64, u64)>,
+    burst_deficit_ns: f64,
     estimate: Option<RateEstimate>,
 }
 impl SampleRateEstimator {
@@ -112,6 +113,7 @@ impl SampleRateEstimator {
             window_ns: u64::from(window_ms) * 1_000_000,
             anchor: None,
             last: None,
+            burst_deficit_ns: 0.0,
             estimate: None,
         })
     }
@@ -119,31 +121,64 @@ impl SampleRateEstimator {
     pub fn reset(&mut self) {
         self.anchor = None;
         self.last = None;
+        self.burst_deficit_ns = 0.0;
         self.estimate = None;
     }
     /// Observes a forward sample position in the same host monotonic clock.
-    /// Reordered/duplicate media positions are ignored. Regressing host time or >100 ms
-    /// unexpected arrival/presentation error resets instead of becoming a hardware correction.
+    /// Reordered/duplicate media positions are ignored; `u64` position wraparound is handled
+    /// cleanly. Regressing host time, single-step disturbances (>100 ms), or cumulative
+    /// multi-packet / prebuffer bursts reset instead of becoming a hardware correction.
     pub fn observe(&mut self, position: u64, host_ns: u64) -> Option<RateEstimate> {
+        let mut disturbed = false;
         if let Some((last_position, last_ns)) = self.last {
             if host_ns < last_ns {
                 self.reset();
-            } else if position <= last_position {
-                return self.estimate;
+                disturbed = true;
             } else {
+                let delta_pos = position.wrapping_sub(last_position);
+                if delta_pos == 0 || delta_pos >= (1_u64 << 63) {
+                    return self.estimate;
+                }
                 let elapsed = host_ns - last_ns;
-                let media_ns = (position - last_position) as f64 * 1_000_000_000.0
-                    / f64::from(self.nominal_rate);
+                let media_ns = delta_pos as f64 * 1_000_000_000.0 / f64::from(self.nominal_rate);
                 if (elapsed as f64 - media_ns).abs() > 100_000_000.0 {
                     self.reset();
+                    disturbed = true;
+                } else {
+                    self.burst_deficit_ns =
+                        (self.burst_deficit_ns + (media_ns - elapsed as f64)).max(0.0);
+                    if self.burst_deficit_ns > 30_000_000.0 {
+                        self.reset();
+                        disturbed = true;
+                    }
                 }
             }
         }
         self.last = Some((position, host_ns));
+        if disturbed {
+            // Do not anchor on the offending burst/stall sample; wait for the next clean step.
+            return self.estimate;
+        }
         let (start_position, start_ns) = *self.anchor.get_or_insert((position, host_ns));
         let elapsed = host_ns.saturating_sub(start_ns);
-        if elapsed >= self.window_ns && position >= start_position {
-            let actual = (position - start_position) as f64 * 1_000_000_000.0 / elapsed as f64;
+        let span_pos = position.wrapping_sub(start_position);
+        if span_pos >= (1_u64 << 63) {
+            self.reset();
+            self.last = Some((position, host_ns));
+            return self.estimate;
+        }
+        // Guard against startup prebuffer bursts before the first second settles.
+        if elapsed < 1_000_000_000 {
+            let cum_media_ns = span_pos as f64 * 1_000_000_000.0 / f64::from(self.nominal_rate);
+            if (cum_media_ns - elapsed as f64).abs() > 25_000_000.0 {
+                self.reset();
+                self.last = Some((position, host_ns));
+                return self.estimate;
+            }
+        }
+        let warmup_ns = (self.window_ns / 4).max(2_000_000_000).min(self.window_ns);
+        if elapsed >= self.window_ns {
+            let actual = span_pos as f64 * 1_000_000_000.0 / elapsed as f64;
             let ppm = (actual / f64::from(self.nominal_rate) - 1.0) * 1_000_000.0;
             self.estimate = if ppm.is_finite() && ppm.abs() <= 5000.0 {
                 Some(RateEstimate {
@@ -154,6 +189,17 @@ impl SampleRateEstimator {
                 None
             };
             self.anchor = Some((position, host_ns));
+        } else if self.estimate.is_none() && elapsed >= warmup_ns {
+            // Fast cold-start estimate before the first full window completes; anchor stays put
+            // so precision continues refining through the full `window_ns`.
+            let actual = span_pos as f64 * 1_000_000_000.0 / elapsed as f64;
+            let ppm = (actual / f64::from(self.nominal_rate) - 1.0) * 1_000_000.0;
+            if ppm.is_finite() && ppm.abs() <= 5000.0 {
+                self.estimate = Some(RateEstimate {
+                    drift_ppm: ppm,
+                    window_ns: elapsed,
+                });
+            }
         }
         self.estimate
     }

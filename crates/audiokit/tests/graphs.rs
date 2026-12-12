@@ -284,9 +284,23 @@ fn receive_fifo_admission_covers_the_maximum_demand_before_decoding() {
 
 #[test]
 fn render_eof_rate_padding_is_reported_once_and_is_not_an_underrun() {
+    // At 0 ppm clock correction, rate staging is bypassed with zero delay and zero EOF padding.
     let source = registration(1, StreamKind::Voice);
+    let mut passthrough = RenderGraph::new(Default::default()).unwrap();
+    passthrough.register(source).unwrap();
+    passthrough
+        .push_pcm(source.key, source.epoch, &[0.2; 135])
+        .unwrap();
+    passthrough.begin_drain().unwrap();
+    let metrics_zero = passthrough.render_into(&mut [0.0; 1920]).unwrap();
+    assert_eq!(metrics_zero.sources[0].rate_staging_frames, 0);
+    assert_eq!(metrics_zero.sources[0].rate_eof_padding_frames, 0);
+    assert_eq!(metrics_zero.sources[0].missing_frames, 0);
+
+    // When nonzero clock correction is active, partial quanta pad once at EOF without underrun.
     let mut graph = RenderGraph::new(Default::default()).unwrap();
     graph.register(source).unwrap();
+    graph.set_clock_correction(source.key, 50).unwrap();
     graph
         .push_pcm(source.key, source.epoch, &[0.2; 135])
         .unwrap();

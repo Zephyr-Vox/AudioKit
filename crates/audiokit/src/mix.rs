@@ -60,16 +60,17 @@ pub enum MixConfigError {
 /// so transitions remain continuous across missing packets.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SourceGainSmoother {
-    current_gain: f32,
-    target_gain: f32,
-    gain_step: f32,
+    current_gain: f64,
+    start_gain: f64,
+    target_gain: f64,
+    fade_frames: usize,
     remaining_frames: usize,
 }
 
 impl SourceGainSmoother {
     /// Returns the current gain at the most recently processed sample frame.
     pub fn current_gain(&self) -> f32 {
-        self.current_gain
+        self.current_gain as f32
     }
 
     /// Applies the requested gain transition in-place to interleaved float PCM.
@@ -93,23 +94,49 @@ impl SourceGainSmoother {
         if channels == 0 || !samples.len().is_multiple_of(usize::from(channels)) {
             return Err(SourceGainSmootherError::InvalidFrameLayout);
         }
+        if !samples.iter().all(|s| s.is_finite()) {
+            return Err(SourceGainSmootherError::NonFiniteSample);
+        }
         let fade_frames = config.fade_frames(sample_rate_hz)?;
-        if target_gain != self.target_gain {
-            self.target_gain = target_gain;
+        let target = f64::from(target_gain);
+        if target != self.target_gain
+            || (self.remaining_frames > 0 && fade_frames != self.fade_frames)
+        {
+            self.start_gain = self.current_gain;
+            self.target_gain = target;
+            self.fade_frames = fade_frames;
             self.remaining_frames = fade_frames;
-            self.gain_step = (target_gain - self.current_gain) / fade_frames as f32;
         }
 
+        if self.remaining_frames == 0 {
+            let gain = self.current_gain as f32;
+            if gain == 1.0 {
+                return Ok(());
+            }
+            for sample in samples.iter_mut() {
+                *sample *= gain;
+            }
+            return Ok(());
+        }
+
+        let lo = self.start_gain.min(self.target_gain);
+        let hi = self.start_gain.max(self.target_gain);
         for frame in samples.chunks_exact_mut(usize::from(channels)) {
             if self.remaining_frames > 0 {
-                self.current_gain += self.gain_step;
                 self.remaining_frames -= 1;
                 if self.remaining_frames == 0 {
                     self.current_gain = self.target_gain;
+                } else {
+                    let completed = self.fade_frames - self.remaining_frames;
+                    let progress = completed as f64 / self.fade_frames as f64;
+                    self.current_gain = (self.start_gain
+                        + (self.target_gain - self.start_gain) * progress)
+                        .clamp(lo, hi);
                 }
             }
+            let gain = self.current_gain as f32;
             for sample in frame {
-                *sample *= self.current_gain;
+                *sample *= gain;
             }
         }
         Ok(())
@@ -125,6 +152,9 @@ pub enum SourceGainSmootherError {
     /// Channel count must be nonzero and divide the interleaved sample count.
     #[error("interleaved PCM sample count must be divisible by a nonzero channel count")]
     InvalidFrameLayout,
+    /// At least one input sample is NaN or infinite.
+    #[error("interleaved PCM sample is not finite")]
+    NonFiniteSample,
     /// The transition configuration or sample rate is invalid.
     #[error(transparent)]
     InvalidConfig(#[from] MixConfigError),

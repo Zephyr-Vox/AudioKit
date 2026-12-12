@@ -2,7 +2,10 @@
 
 use thiserror::Error;
 
-use super::diagnostics::{TRUE_PEAK_GROUP_DELAY_FRAMES, TruePeakEstimator};
+use super::diagnostics::{
+    TRUE_PEAK_GROUP_DELAY_FRAMES, TRUE_PEAK_WINDOW_FRAMES, TruePeakEstimator, TruePeakPhases,
+    true_peak_l1_bound, true_peak_phases_ref,
+};
 
 /// User-adjustable parameters for the linked-channel master limiter.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -166,58 +169,114 @@ pub struct MasterLimiter {
     sample_rate_hz: u32,
     channels: usize,
     config: LimiterConfig,
+    true_peak_detection: bool,
     ceiling: f32,
     detector_ceiling: f32,
+    fir_bypass_threshold: f32,
     lookahead_frames: usize,
     attack_frames: usize,
-    release_coefficient: f32,
+    release_coefficient: f64,
     delay: Vec<f32>,
     true_peak_delay: Vec<f32>,
     sample_peaks: Vec<f32>,
     targets: Vec<f32>,
+    active_targets_count: usize,
+    hot_fir_countdown: usize,
     true_peak_estimator: TruePeakEstimator,
     cursor_frame: usize,
-    gain: f32,
+    gain: f64,
 }
 
 impl MasterLimiter {
-    /// Creates a limiter for a fixed interleaved sample format up to 384 kHz.
+    /// Creates a limiter with 4x oversampled true-peak detection for a fixed interleaved
+    /// sample format up to 384 kHz.
     pub fn new(
         sample_rate_hz: u32,
         channels: u8,
         config: LimiterConfig,
     ) -> Result<Self, LimiterError> {
+        Self::new_with_mode(sample_rate_hz, channels, config, true)
+    }
+
+    /// Creates a low-overhead sample-peak lookahead limiter without 4x oversampling.
+    ///
+    /// Intended for per-source protection before floating-point bus summation when a downstream
+    /// true-peak [`MasterLimiter::new`] protects the final DAC output.
+    pub fn new_sample_peak(
+        sample_rate_hz: u32,
+        channels: u8,
+        config: LimiterConfig,
+    ) -> Result<Self, LimiterError> {
+        Self::new_with_mode(sample_rate_hz, channels, config, false)
+    }
+
+    fn new_with_mode(
+        sample_rate_hz: u32,
+        channels: u8,
+        config: LimiterConfig,
+        true_peak_detection: bool,
+    ) -> Result<Self, LimiterError> {
         if sample_rate_hz == 0 || sample_rate_hz > 384_000 || channels == 0 {
             return Err(LimiterError::InvalidFormat);
         }
         let config = config.validate()?;
+        let attack_frames =
+            ((config.attack_ms * sample_rate_hz as f32 / 1000.0).ceil() as usize).max(1);
+        // Reserve TRUE_PEAK_GROUP_DELAY_FRAMES ahead of attack_frames only when 4x true-peak
+        // reconstruction is active so inter-sample peaks still receive the full attack ramp.
+        let min_lookahead = if true_peak_detection {
+            TRUE_PEAK_GROUP_DELAY_FRAMES + attack_frames
+        } else {
+            attack_frames
+        };
         let lookahead_frames = ((config.lookahead_ms * sample_rate_hz as f32 / 1000.0).ceil()
             as usize)
-            .max(TRUE_PEAK_GROUP_DELAY_FRAMES);
-        let attack_frames = ((config.attack_ms * sample_rate_hz as f32 / 1000.0).ceil() as usize)
-            .max(1)
-            .min(lookahead_frames);
+            .max(min_lookahead);
         let delay_frames = lookahead_frames.saturating_add(1);
-        let release_seconds = config.release_ms / 1000.0;
-        let release_coefficient = (-1.0 / (release_seconds * sample_rate_hz as f32)).exp();
+        let release_seconds = f64::from(config.release_ms) / 1000.0;
+        let release_coefficient = (-1.0_f64 / (release_seconds * f64::from(sample_rate_hz))).exp();
+        let ceiling = 10.0_f32.powf(config.ceiling_dbfs / 20.0);
+        let detector_ceiling =
+            10.0_f32.powf((config.ceiling_dbfs - config.reconstruction_headroom_db) / 20.0);
+        let fir_bypass_threshold = if true_peak_detection {
+            detector_ceiling / true_peak_l1_bound()
+        } else {
+            detector_ceiling
+        };
         Ok(Self {
             sample_rate_hz,
             channels: usize::from(channels),
             config,
-            ceiling: 10.0_f32.powf(config.ceiling_dbfs / 20.0),
-            detector_ceiling: 10.0_f32
-                .powf((config.ceiling_dbfs - config.reconstruction_headroom_db) / 20.0),
+            true_peak_detection,
+            ceiling,
+            detector_ceiling,
+            fir_bypass_threshold,
             lookahead_frames,
             attack_frames,
             release_coefficient,
             delay: vec![0.0; delay_frames * usize::from(channels)],
-            true_peak_delay: vec![0.0; delay_frames],
+            true_peak_delay: if true_peak_detection {
+                vec![0.0; delay_frames]
+            } else {
+                Vec::new()
+            },
             sample_peaks: vec![0.0; delay_frames],
             targets: vec![1.0; delay_frames],
-            true_peak_estimator: TruePeakEstimator::new(usize::from(channels)),
+            active_targets_count: 0,
+            hot_fir_countdown: 0,
+            true_peak_estimator: TruePeakEstimator::new(if true_peak_detection {
+                usize::from(channels)
+            } else {
+                0
+            }),
             cursor_frame: 0,
             gain: 1.0,
         })
+    }
+
+    /// Returns whether 4x oversampled true-peak detection is enabled.
+    pub const fn true_peak_detection(&self) -> bool {
+        self.true_peak_detection
     }
 
     /// Returns the active limiter parameters.
@@ -234,7 +293,12 @@ impl MasterLimiter {
     /// Reconfiguration is intentionally explicit because changing lookahead
     /// changes playback latency. Callers should apply it at a stream boundary.
     pub fn set_config(&mut self, config: LimiterConfig) -> Result<(), LimiterError> {
-        let replacement = Self::new(self.sample_rate_hz, self.channels as u8, config)?;
+        let replacement = Self::new_with_mode(
+            self.sample_rate_hz,
+            self.channels as u8,
+            config,
+            self.true_peak_detection,
+        )?;
         *self = replacement;
         Ok(())
     }
@@ -245,22 +309,166 @@ impl MasterLimiter {
         self.true_peak_delay.fill(0.0);
         self.sample_peaks.fill(0.0);
         self.targets.fill(1.0);
-        self.true_peak_estimator.reset(self.channels);
+        self.active_targets_count = 0;
+        self.hot_fir_countdown = 0;
+        if self.true_peak_detection {
+            self.true_peak_estimator.reset(self.channels);
+        }
         self.cursor_frame = 0;
         self.gain = 1.0;
     }
 
     /// Refreshes a slot after either its raw samples or reconstructed peak changes.
     /// All other slot targets remain valid until their own next write.
+    #[inline]
     fn refresh_target(&mut self, frame: usize) {
-        let peak = self.sample_peaks[frame].max(self.true_peak_delay[frame]);
-        self.targets[frame] = if peak > self.detector_ceiling {
+        let was_active = self.targets[frame] < 1.0;
+        let peak = if self.true_peak_detection {
+            self.sample_peaks[frame].max(self.true_peak_delay[frame])
+        } else {
+            self.sample_peaks[frame]
+        };
+        let next_target = if peak > self.detector_ceiling {
             // Preserve f32 order and a few ULPs of margin: division/multiplication
             // rounding must not turn an exact target into a safety clamp.
             (self.detector_ceiling * (1.0 - 4.0 * f32::EPSILON)) / peak
         } else {
             1.0
         };
+        let is_active = next_target < 1.0;
+        self.targets[frame] = next_target;
+        if is_active && !was_active {
+            self.active_targets_count += 1;
+        } else if !is_active && was_active {
+            self.active_targets_count -= 1;
+        }
+    }
+
+    /// Processes one interleaved block in place without heap allocation.
+    ///
+    /// Channels share one detector and gain envelope, preserving stereo balance.
+    /// Because the internal lookahead ring holds at least `TRUE_PEAK_GROUP_DELAY_FRAMES + 2`
+    /// frames, each input frame is written into the ring before its slot in `samples` is
+    /// overwritten with the delayed output.
+    pub fn process_interleaved_in_place(
+        &mut self,
+        samples: &mut [f32],
+    ) -> Result<LimiterFrameMetrics, LimiterError> {
+        if !samples.len().is_multiple_of(self.channels) {
+            return Err(LimiterError::IncompleteFrame);
+        }
+        let mut block_peak = 0.0_f32;
+        for &sample in samples.iter() {
+            if !sample.is_finite() {
+                return Err(LimiterError::NonFiniteSample);
+            }
+            block_peak = block_peak.max(sample.abs());
+        }
+
+        let delay_frames = self.delay.len() / self.channels;
+        let mut metrics = LimiterFrameMetrics {
+            lookahead_frames: self.lookahead_frames.min(u32::MAX as usize) as u32,
+            ..LimiterFrameMetrics::default()
+        };
+        if samples.is_empty() {
+            return Ok(metrics);
+        }
+
+        // Bit-exact quiet block fast path: when the entire block, FIR window, target ring,
+        // and gain envelope are strictly below threshold/unity, no gain reduction or safety
+        // clamp can trigger anywhere in the block.
+        if block_peak <= self.fir_bypass_threshold
+            && self.hot_fir_countdown == 0
+            && self.active_targets_count == 0
+            && self.gain == 1.0
+        {
+            self.process_quiet_block_in_place(samples, delay_frames);
+            return Ok(metrics);
+        }
+
+        let mut min_gain = 1.0_f64;
+        let phases = self.true_peak_detection.then(true_peak_phases_ref);
+        for frame_slice in samples.chunks_exact_mut(self.channels) {
+            self.process_frame_into(
+                frame_slice,
+                delay_frames,
+                phases,
+                &mut metrics,
+                &mut min_gain,
+            );
+        }
+        if min_gain < 1.0 {
+            let reduction = (-20.0 * min_gain.max(f64::from(f32::MIN_POSITIVE)).log10() * 1000.0)
+                .ceil()
+                .max(0.0) as u32;
+            metrics.max_gain_reduction_millidb = reduction;
+        }
+        Ok(metrics)
+    }
+
+    #[inline]
+    fn process_quiet_block_in_place(&mut self, samples: &mut [f32], delay_frames: usize) {
+        let channels = self.channels;
+        if self.true_peak_detection {
+            // Keep the true-peak history bit-exact for the next block in O(min(frames, 64)).
+            self.true_peak_estimator
+                .push_quiet_interleaved(samples, channels);
+        }
+
+        let mut cursor = self.cursor_frame;
+        if self.true_peak_detection {
+            for frame_slice in samples.chunks_exact_mut(channels) {
+                let write_frame = if cursor == 0 {
+                    delay_frames - 1
+                } else {
+                    cursor - 1
+                };
+                let write_start = write_frame * channels;
+                self.delay[write_start..write_start + channels].copy_from_slice(frame_slice);
+                self.sample_peaks[write_frame] = 0.0;
+                self.true_peak_delay[write_frame] = 0.0;
+                let output_start = cursor * channels;
+                frame_slice.copy_from_slice(&self.delay[output_start..output_start + channels]);
+                cursor += 1;
+                if cursor == delay_frames {
+                    cursor = 0;
+                }
+            }
+        } else {
+            for frame_slice in samples.chunks_exact_mut(channels) {
+                let write_frame = if cursor == 0 {
+                    delay_frames - 1
+                } else {
+                    cursor - 1
+                };
+                let write_start = write_frame * channels;
+                self.delay[write_start..write_start + channels].copy_from_slice(frame_slice);
+                self.sample_peaks[write_frame] = 0.0;
+                let output_start = cursor * channels;
+                frame_slice.copy_from_slice(&self.delay[output_start..output_start + channels]);
+                cursor += 1;
+                if cursor == delay_frames {
+                    cursor = 0;
+                }
+            }
+        }
+        self.cursor_frame = cursor;
+    }
+
+    /// Processes one interleaved block into a caller-provided output buffer without allocation.
+    pub fn process_interleaved_into(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<LimiterFrameMetrics, LimiterError> {
+        if !input.len().is_multiple_of(self.channels) || output.len() != input.len() {
+            return Err(LimiterError::IncompleteFrame);
+        }
+        if input.iter().any(|sample| !sample.is_finite()) {
+            return Err(LimiterError::NonFiniteSample);
+        }
+        output.copy_from_slice(input);
+        self.process_interleaved_in_place(output)
     }
 
     /// Processes one interleaved block and returns an equally sized delayed block.
@@ -277,58 +485,88 @@ impl MasterLimiter {
         if input.iter().any(|sample| !sample.is_finite()) {
             return Err(LimiterError::NonFiniteSample);
         }
+        let mut output = input.to_vec();
+        let metrics = self.process_interleaved_in_place(&mut output)?;
+        Ok((output, metrics))
+    }
 
-        let delay_frames = self.delay.len() / self.channels;
-        let mut output = Vec::with_capacity(input.len());
-        let mut metrics = LimiterFrameMetrics {
-            lookahead_frames: self.lookahead_frames.min(u32::MAX as usize) as u32,
-            ..LimiterFrameMetrics::default()
+    #[inline]
+    fn process_frame_into(
+        &mut self,
+        frame_slice: &mut [f32],
+        delay_frames: usize,
+        phases: Option<&TruePeakPhases>,
+        metrics: &mut LimiterFrameMetrics,
+        min_gain: &mut f64,
+    ) {
+        // Ring length is lookahead + 1, so ingress always writes behind the cursor.
+        let write_frame = if self.cursor_frame == 0 {
+            delay_frames - 1
+        } else {
+            self.cursor_frame - 1
         };
-
-        for input_frame in input.chunks_exact(self.channels) {
-            // Ring length is lookahead + 1, so ingress always writes behind the cursor.
-            let write_frame = if self.cursor_frame == 0 {
-                delay_frames - 1
-            } else {
-                self.cursor_frame - 1
-            };
-            let write_start = write_frame * self.channels;
-            self.delay[write_start..write_start + self.channels].copy_from_slice(input_frame);
-            self.sample_peaks[write_frame] = input_frame
-                .iter()
-                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        let write_start = write_frame * self.channels;
+        self.delay[write_start..write_start + self.channels].copy_from_slice(frame_slice);
+        let frame_peak = frame_slice
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        self.sample_peaks[write_frame] = frame_peak;
+        if let Some(phases) = phases {
+            // Clear stale reconstructed peak from the previous ring lap before recomputing target.
+            self.true_peak_delay[write_frame] = 0.0;
             self.refresh_target(write_frame);
-            let true_peak =
-                input_frame
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .fold(0.0_f64, |peak, (channel, sample)| {
-                        peak.max(self.true_peak_estimator.observe_sample(
-                            f64::from(sample),
-                            channel,
-                            self.channels,
-                        ))
-                    }) as f32;
-            // Fractional phases reconstruct positions 63..63.75 frames behind ingress.
-            // Attribute their maximum to the nearest delayed frame before it is emitted.
+
+            if frame_peak > self.fir_bypass_threshold {
+                self.hot_fir_countdown = TRUE_PEAK_WINDOW_FRAMES;
+            }
             let true_peak_frame = if write_frame >= TRUE_PEAK_GROUP_DELAY_FRAMES {
                 write_frame - TRUE_PEAK_GROUP_DELAY_FRAMES
             } else {
                 write_frame + delay_frames - TRUE_PEAK_GROUP_DELAY_FRAMES
             };
-            self.true_peak_delay[true_peak_frame] = true_peak;
-            // The ring is at least 65 frames: these two writes touch distinct slots.
-            // Refresh both, including the old reconstructed peak at the raw write slot.
-            self.refresh_target(true_peak_frame);
+            if self.hot_fir_countdown > 0 {
+                let mut true_peak = 0.0_f32;
+                for (channel, &sample) in frame_slice.iter().enumerate() {
+                    true_peak = true_peak.max(self.true_peak_estimator.observe_sample_with_phases(
+                        sample,
+                        channel,
+                        self.channels,
+                        phases,
+                    ));
+                }
+                self.hot_fir_countdown -= 1;
+                self.true_peak_delay[true_peak_frame] = true_peak;
+                self.refresh_target(true_peak_frame);
+            } else {
+                for (channel, &sample) in frame_slice.iter().enumerate() {
+                    self.true_peak_estimator
+                        .push_sample(sample, channel, self.channels);
+                }
+                self.true_peak_delay[true_peak_frame] = 0.0;
+                if self.targets[true_peak_frame] < 1.0 {
+                    self.refresh_target(true_peak_frame);
+                }
+            }
+        } else {
+            self.refresh_target(write_frame);
+        }
 
-            let mut upcoming_target = 1.0_f32;
+        if self.active_targets_count == 0 {
+            if self.gain < 1.0 {
+                self.gain = 1.0 + (self.gain - 1.0) * self.release_coefficient;
+                if 1.0 - self.gain <= 1e-7 {
+                    self.gain = 1.0;
+                }
+            }
+        } else {
+            let mut upcoming_target = 1.0_f64;
             let mut scheduled_gain = self.gain;
             // Two contiguous slices retain distance order without per-candidate modulo.
             let tail_len = (delay_frames - self.cursor_frame).min(self.attack_frames + 1);
             let tail = &self.targets[self.cursor_frame..self.cursor_frame + tail_len];
             let head = &self.targets[..self.attack_frames + 1 - tail_len];
             for (distance, &target) in tail.iter().chain(head.iter()).enumerate() {
+                let target = f64::from(target);
                 upcoming_target = upcoming_target.min(target);
                 if target < self.gain {
                     // Each peak imposes its own deadline. Combining only the
@@ -336,7 +574,7 @@ impl MasterLimiter {
                     let candidate_gain = if distance == 0 {
                         target
                     } else {
-                        self.gain + (target - self.gain) / distance as f32
+                        self.gain + (target - self.gain) / distance as f64
                     };
                     scheduled_gain = scheduled_gain.min(candidate_gain);
                 }
@@ -347,17 +585,25 @@ impl MasterLimiter {
             } else if upcoming_target > self.gain {
                 self.gain =
                     upcoming_target + (self.gain - upcoming_target) * self.release_coefficient;
+                if upcoming_target - self.gain <= 1e-7 {
+                    self.gain = upcoming_target;
+                }
             }
+        }
 
-            let reduction = (-20.0 * self.gain.max(f32::MIN_POSITIVE).log10() * 1000.0)
-                .ceil()
-                .max(0.0) as u32;
-            metrics.max_gain_reduction_millidb = metrics.max_gain_reduction_millidb.max(reduction);
+        if self.gain < *min_gain {
+            *min_gain = self.gain;
+        }
 
-            let output_start = self.cursor_frame * self.channels;
-            for channel in 0..self.channels {
-                let mut sample = self.delay[output_start + channel] * self.gain;
-                if self.gain < 0.999_999 {
+        let output_start = self.cursor_frame * self.channels;
+        if self.gain == 1.0 && self.active_targets_count == 0 {
+            frame_slice.copy_from_slice(&self.delay[output_start..output_start + self.channels]);
+        } else {
+            let gain_f32 = self.gain as f32;
+            let attenuated = self.gain < 0.999_999;
+            for (channel, out_slot) in frame_slice.iter_mut().enumerate() {
+                let mut sample = self.delay[output_start + channel] * gain_f32;
+                if attenuated {
                     metrics.attenuated_samples = metrics.attenuated_samples.saturating_add(1);
                 }
                 if sample.abs() > self.ceiling {
@@ -371,15 +617,13 @@ impl MasterLimiter {
                     metrics.safety_clamped_samples =
                         metrics.safety_clamped_samples.saturating_add(1);
                 }
-                output.push(sample);
-            }
-            self.cursor_frame += 1;
-            if self.cursor_frame == delay_frames {
-                self.cursor_frame = 0;
+                *out_slot = sample;
             }
         }
-
-        Ok((output, metrics))
+        self.cursor_frame += 1;
+        if self.cursor_frame == delay_frames {
+            self.cursor_frame = 0;
+        }
     }
 }
 
@@ -614,5 +858,30 @@ mod tests {
             "max overshoot was {} ppb",
             metrics.max_safety_overshoot_ppb
         );
+    }
+
+    #[test]
+    fn sample_peak_limiter_protects_hot_transients_with_short_lookahead() {
+        let config = LimiterConfig {
+            ceiling_dbfs: -3.0,
+            lookahead_ms: 1.5,
+            attack_ms: 0.5,
+            ..LimiterConfig::default()
+        };
+        let mut limiter = MasterLimiter::new_sample_peak(48_000, 2, config).unwrap();
+        assert!(!limiter.true_peak_detection());
+        assert_eq!(limiter.lookahead_frames(), 72);
+        let mut input = vec![0.25; 600 * 2];
+        input[200 * 2] = 3.0;
+        input[200 * 2 + 1] = -1.5;
+
+        let (output, metrics) = limiter.process_interleaved(&input).unwrap();
+        let ceiling = 10.0_f32.powf(-3.0 / 20.0);
+        assert!(output.iter().all(|s| s.abs() <= ceiling + 1e-6));
+        assert!(metrics.attenuated_samples > 0);
+        assert_eq!(metrics.safety_clamped_samples, 0);
+        // Stereo link preserves exact L/R ratio at the attenuated transient.
+        let peak_frame = 200 + limiter.lookahead_frames();
+        assert!((output[peak_frame * 2] + 2.0 * output[peak_frame * 2 + 1]).abs() < 1e-5);
     }
 }

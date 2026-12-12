@@ -84,9 +84,10 @@ impl OpusEncoder {
                 ));
             }
         };
-        if max_payload == 0 || max_payload > MAX_OPUS_PACKET {
+        let min_payload = if profile == OpusProfile::Other { 16 } else { 1 };
+        if max_payload < min_payload || max_payload > MAX_OPUS_PACKET {
             return Err(AudioError::InvalidConfig(
-                "Opus payload budget must be 1..=4000 bytes".into(),
+                "Opus payload budget is outside supported range".into(),
             ));
         }
         let mut encoder =
@@ -203,10 +204,17 @@ impl AudioEncoder for OpusEncoder {
     fn lookahead(&self) -> Option<SampleFrames> {
         Some(self.lookahead)
     }
+    fn set_target_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
+        OpusEncoder::set_target_bitrate_bps(self, bits_per_second)
+    }
     fn encode_into(&mut self, pcm: &[f32], output: &mut [u8]) -> AudioResult<usize> {
         self.validate_buffers(pcm.len(), output.len())?;
-        if !pcm.iter().all(|s| s.is_finite()) {
-            return Err(AudioError::InvalidFrame("non-finite Opus PCM".into()));
+        // Reject non-finite or extreme magnitudes (>64.0) before C libopus so internal
+        // energy squaring / float-to-int conversions cannot overflow or trigger C UB.
+        if !pcm.iter().all(|s| s.is_finite() && s.abs() <= 64.0) {
+            return Err(AudioError::InvalidFrame(
+                "non-finite or out-of-range Opus PCM".into(),
+            ));
         }
         self.encoder
             .encode_float(pcm, &mut output[..self.max_payload])
@@ -307,6 +315,11 @@ impl AudioDecoder for OpusDecoder {
         if frames as u64 != self.frames.get() {
             return Err(AudioError::Processing(
                 "Opus produced an unexpected duration".into(),
+            ));
+        }
+        if !output[..self.samples].iter().all(|s| s.is_finite()) {
+            return Err(AudioError::Processing(
+                "Opus decoder produced non-finite PCM".into(),
             ));
         }
         Ok(self.frames)

@@ -182,17 +182,32 @@ impl PcmResampler {
                 FixedSync::Both,
             )
             .map(|resampler| ResamplerEngine::Fft(Box::new(resampler))),
-            ResamplerQuality::HighQuality => Async::<f32>::new_sinc(
-                output_rate as f64 / input_rate as f64,
-                1.0,
-                &SincInterpolationParameters {
-                    f_cutoff: Some(0.99),
-                    ..SincInterpolationParameters::default()
-                },
-                input_format.frame_samples,
-                channels,
-                FixedAsync::Input,
-            )
+            ResamplerQuality::HighQuality => {
+                let ratio = output_rate as f64 / input_rate as f64;
+                // Rubato's automatic cutoff assumes ~1:1 transition width in input-sample units.
+                // When downsampling, widen the stopband margin inversely with ratio so
+                // destination Nyquist stays firmly inside the anti-aliasing stopband.
+                let f_cutoff = if ratio < 1.0 {
+                    let base = rubato::calculate_cutoff::<f32>(
+                        256,
+                        rubato::WindowFunction::BlackmanHarris2,
+                    ) as f64;
+                    Some(((1.0 - (1.0 - base) / ratio).clamp(0.5, base)) as f32)
+                } else {
+                    None
+                };
+                Async::<f32>::new_sinc(
+                    ratio,
+                    1.0,
+                    &SincInterpolationParameters {
+                        f_cutoff,
+                        ..SincInterpolationParameters::default()
+                    },
+                    input_format.frame_samples,
+                    channels,
+                    FixedAsync::Input,
+                )
+            }
             .map(|resampler| ResamplerEngine::Sinc(Box::new(resampler))),
         }
         .map_err(|error| {
@@ -245,7 +260,7 @@ impl PcmResampler {
             .map(|s| f32::from(*s) / 32_768.0)
             .collect::<Vec<_>>();
         let floating = self.process_f32(&normalized)?;
-        let mut output = floating
+        let output = floating
             .into_iter()
             .map(|sample| {
                 (sample * 32_768.0)
@@ -253,15 +268,22 @@ impl PcmResampler {
                     .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
             })
             .collect::<Vec<_>>();
-        // Explicit legacy compatibility only. ContinuousResampler never pads individual blocks.
-        output.resize(self.output_format.interleaved_samples(), 0);
         Ok(output)
     }
 
-    /// Converts one worker block to its natural variable-length f32 output.
-    /// Preserves over-full-scale PCM; no quantization, packet padding or clipping.
-    /// Allocation is worker-only. Hosts join output via a frame FIFO, not resize().
-    pub fn process_f32(&mut self, input: &[f32]) -> Result<Vec<f32>, MediaError> {
+    /// Converts one worker block into an internal preallocated buffer and appends to `out`.
+    /// Zero heap allocation once `out` has sufficient capacity.
+    pub fn process_f32_into(
+        &mut self,
+        input: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<(), MediaError> {
+        let converted = self.process_f32_slice(input)?;
+        out.extend_from_slice(converted);
+        Ok(())
+    }
+
+    fn process_f32_slice<'a>(&'a mut self, input: &'a [f32]) -> Result<&'a [f32], MediaError> {
         if input.len() != self.input_format.interleaved_samples() {
             return Err(MediaError::InvalidFrame(format!(
                 "resampler input has {} samples, expected {}",
@@ -275,15 +297,15 @@ impl PcmResampler {
             ));
         }
         let Some(resampler) = self.resampler.as_mut() else {
-            return Ok(input.to_vec());
+            return Ok(input);
         };
         self.input_buffer.copy_from_slice(input);
         let channels = usize::from(self.input_format.channels);
         let output_frames = resampler.output_frames_next();
-        if output_frames > self.output_format.frame_samples {
+        if output_frames.saturating_mul(channels) > self.output_buffer.len() {
             return Err(MediaError::Processing(format!(
-                "resampler produced a {output_frames}-frame block, expected at most {}",
-                self.output_format.frame_samples
+                "resampler produced a {output_frames}-frame block exceeding output buffer capacity {}",
+                self.output_buffer.len() / channels
             )));
         }
         let (_, written_frames) = {
@@ -314,8 +336,14 @@ impl PcmResampler {
                 "resampler produced {written_frames} frames, expected {output_frames}"
             )));
         }
+        Ok(&self.output_buffer[..written_frames * channels])
+    }
 
-        Ok(self.output_buffer[..written_frames * channels].to_vec())
+    /// Converts one worker block to its natural variable-length f32 output.
+    /// Preserves over-full-scale PCM; no quantization, packet padding or clipping.
+    /// Allocation is worker-only. Hosts join output via a frame FIFO, not resize().
+    pub fn process_f32(&mut self, input: &[f32]) -> Result<Vec<f32>, MediaError> {
+        Ok(self.process_f32_slice(input)?.to_vec())
     }
 
     /// Returns the filter's startup/group delay in output sample frames.
@@ -359,12 +387,10 @@ impl QueueDriftController {
         target_samples: usize,
         max_correction_ppm: u16,
     ) -> Result<Self, MediaError> {
-        if format.sample_rate == 0
-            || format.channels == 0
-            || format.frame_samples == 0
-            || target_samples == 0
-            || max_correction_ppm > 1_000
-        {
+        let format = format
+            .validate()
+            .map_err(|err| MediaError::InvalidFrame(err.to_string()))?;
+        if target_samples == 0 || max_correction_ppm > 1_000 {
             return Err(MediaError::InvalidFrame(
                 "invalid queue drift controller format, target, or correction limit".to_owned(),
             ));
@@ -388,16 +414,17 @@ impl QueueDriftController {
         let block_ms = self.frame_samples as f64 * 1000.0 / f64::from(self.sample_rate_hz);
         let queue_ms =
             projected_samples as f64 / self.channels * 1000.0 / f64::from(self.sample_rate_hz);
-        // Legacy caller has no independent device-demand clock yet. Large bursts are
-        // a recovery disturbance, never evidence for a hardware ratio correction.
-        let state = if (queue_ms - self.controller.config().target_ms).abs() > 100.0 {
-            crate::clock::QueueClockState::Recovering
-        } else {
-            crate::clock::QueueClockState::Running
-        };
+        // Huge backlog bursts above the recovery band reset instead of driving a clock correction,
+        // while an empty/low queue below target_ms always drives positive catch-up.
+        let target_ms = self.controller.config().target_ms;
+        let overflow_limit_ms = target_ms + (target_ms * 2.0).max(100.0);
+        if !queue_ms.is_finite() || queue_ms > 10_000.0 || queue_ms > overflow_limit_ms {
+            self.controller.reset();
+            return (0, false);
+        }
         let update = self
             .controller
-            .update(queue_ms, block_ms, state)
+            .update(queue_ms, block_ms, crate::clock::QueueClockState::Running)
             .unwrap_or_default();
         (update.correction_ppm, update.saturated)
     }
@@ -467,13 +494,13 @@ impl PcmClockDriftCorrector {
             })
             .collect())
     }
-    /// Applies bounded linked-channel Slip to one f32 quantum without clipping/quantization.
-    /// Variable output length is retained by the downstream source FIFO; worker-only allocation.
-    pub fn process_f32(
+    /// Applies bounded linked-channel Slip to one f32 quantum and borrows the preallocated output
+    /// slice without any heap allocation.
+    pub fn process_f32_ref(
         &mut self,
         input: &[f32],
         requested_correction_ppm: i32,
-    ) -> Result<Vec<f32>, MediaError> {
+    ) -> Result<&[f32], MediaError> {
         if input.len() != self.format.interleaved_samples() {
             return Err(MediaError::InvalidFrame(format!(
                 "clock drift input has {} samples, expected {}",
@@ -518,7 +545,19 @@ impl PcmClockDriftCorrector {
                 "clock drift corrector produced {written_frames} frames, expected {output_frames}"
             )));
         }
-        Ok(self.output_buffer[..written_frames * channels].to_vec())
+        Ok(&self.output_buffer[..written_frames * channels])
+    }
+
+    /// Applies bounded linked-channel Slip to one f32 quantum without clipping/quantization.
+    /// Variable output length is retained by the downstream source FIFO; worker-only allocation.
+    pub fn process_f32(
+        &mut self,
+        input: &[f32],
+        requested_correction_ppm: i32,
+    ) -> Result<Vec<f32>, MediaError> {
+        Ok(self
+            .process_f32_ref(input, requested_correction_ppm)?
+            .to_vec())
     }
 }
 
@@ -856,10 +895,8 @@ mod tests {
                 PcmResampler::new_with_config(input_format, output_format, config).unwrap();
             let silence = vec![0; input_format.interleaved_samples()];
             for _ in 0..8 {
-                assert_eq!(
-                    converter.process_i16(&silence).unwrap().len(),
-                    output_format.interleaved_samples()
-                );
+                let len = converter.process_i16(&silence).unwrap().len();
+                assert!(len > 0 && len <= output_format.interleaved_samples());
             }
             let delay_ms =
                 converter.output_delay_frames() as f64 * 1_000.0 / f64::from(output_rate);
@@ -921,14 +958,13 @@ mod tests {
 
         let balanced_passband = measure_rms(ResamplerQuality::Balanced, 20_000.0);
         let high_quality_passband = measure_rms(ResamplerQuality::HighQuality, 20_000.0);
-        let balanced_transition = measure_rms(ResamplerQuality::Balanced, 21_800.0);
-        let high_quality_transition = measure_rms(ResamplerQuality::HighQuality, 21_800.0);
+        let high_quality_nyquist = measure_rms(ResamplerQuality::HighQuality, 22_050.0);
         let high_quality_stopband = measure_rms(ResamplerQuality::HighQuality, 23_900.0);
 
         assert!((high_quality_passband / balanced_passband - 1.0).abs() < 0.01);
         assert!(
-            high_quality_transition > balanced_transition * 3.0,
-            "high-quality transition RMS {high_quality_transition} did not exceed balanced RMS {balanced_transition}"
+            high_quality_nyquist < 10.0,
+            "nyquist alias RMS was {high_quality_nyquist}"
         );
         assert!(
             high_quality_stopband < 1.0,
