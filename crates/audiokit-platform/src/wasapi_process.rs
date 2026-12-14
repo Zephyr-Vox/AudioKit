@@ -522,9 +522,11 @@ fn activate_process_loopback(
     .map_err(|error| {
         NativeAudioError::UnsupportedConfig(format!("activate WASAPI process loopback: {error}"))
     })?;
-    let client = receiver
-        .recv_timeout(ACTIVATION_TIMEOUT)
-        .map_err(|error| NativeAudioError::Backend(format!("wait for WASAPI activation: {error}")))?
+    receiver.recv_timeout(ACTIVATION_TIMEOUT).map_err(|error| {
+        NativeAudioError::Backend(format!("wait for WASAPI activation: {error}"))
+    })?;
+    let client: Audio::IAudioClient = get_activation_result(&operation)
+        .and_then(|interface| interface.cast())
         .map_err(|error| {
             NativeAudioError::UnsupportedConfig(format!(
                 "activate WASAPI process loopback: {error}"
@@ -540,22 +542,15 @@ fn activate_process_loopback(
 }
 
 #[windows::core::implement(Audio::IActivateAudioInterfaceCompletionHandler)]
-struct ActivationHandler(
-    std_mpsc::SyncSender<windows::core::Result<Audio::IAudioClient>>,
-    Arc<ActivationLifetime>,
-);
+struct ActivationHandler(std_mpsc::SyncSender<()>, Arc<ActivationLifetime>);
 
 impl Audio::IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     fn ActivateCompleted(
         &self,
-        operation: Ref<'_, Audio::IActivateAudioInterfaceAsyncOperation>,
+        _operation: Ref<'_, Audio::IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
         let _keep_alive = &self.1;
-        let result = operation
-            .ok()
-            .and_then(get_activation_result)
-            .and_then(|interface| interface.cast());
-        let _ = self.0.send(result);
+        let _ = self.0.send(());
         Ok(())
     }
 }
