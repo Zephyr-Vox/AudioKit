@@ -1566,3 +1566,40 @@ fn remove_remote_source_preserves_local_mute_and_gain_across_rejoin() {
         "default-gain peer failed to mute under speaker_deafened: peak={tail_peak}"
     );
 }
+
+#[test]
+fn playback_reference_44100_sinc_overshoot_clamps_for_sonora_aec() {
+    let playback_44k = AudioFormat::new(44_100, ChannelLayout::Stereo).unwrap();
+    let settings = EngineAudioSettings {
+        dsp: VoiceDspSettings {
+            aec_enabled: true,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut session = VoiceSessionCore::new(mono_48k(), playback_44k, settings).unwrap();
+
+    // Full-scale step transition at 44.1 kHz stereo rings above +/-1.0 when sinc-resampled to
+    // 48 kHz mono for Sonora AEC; verify feed_playback_reference accepts it cleanly without error.
+    let mut ref_pcm = vec![0.0_f32; 4_410 * 2];
+    for frame in 1_000..1_200 {
+        ref_pcm[frame * 2] = 1.0;
+        ref_pcm[frame * 2 + 1] = 1.0;
+    }
+    for frame in 1_200..1_400 {
+        ref_pcm[frame * 2] = -1.0;
+        ref_pcm[frame * 2 + 1] = -1.0;
+    }
+    for chunk in ref_pcm.chunks(441 * 2) {
+        session
+            .feed_playback_reference(chunk, 20)
+            .expect("44.1 kHz sinc overshoot reference should clamp cleanly for Sonora AEC");
+    }
+    let mic = sine(48_000, 1, 480, 300.0, 0.2);
+    session
+        .process_mic_capture(&mic, |_| {})
+        .expect("mic capture after 44.1 kHz AEC reference");
+}

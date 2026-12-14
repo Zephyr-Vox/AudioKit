@@ -920,7 +920,15 @@ impl VoiceSessionCore {
             .min(500);
         while self.ref_fifo.len() >= self.ref_quantum_scratch.len() {
             for slot in &mut self.ref_quantum_scratch {
-                *slot = self.ref_fifo.pop_front().expect("complete ref quantum");
+                let sample = self.ref_fifo.pop_front().expect("complete ref quantum");
+                // Sinc resampling can ring slightly above unity on hot valid [-1, 1] playback
+                // peaks; clamp in-place before Sonora AEC so the render reference path never
+                // allocates or rejects valid 44.1 kHz playback transients.
+                *slot = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
             }
             self.mic_frontend
                 .analyze_render(&self.ref_quantum_scratch, delay_ms)?;

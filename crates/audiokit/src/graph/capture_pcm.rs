@@ -215,6 +215,12 @@ impl CapturePcmGraph {
             / 1000
             + 64) as usize
             * usize::from(config.output_format.channels());
+        let render_quantum_samples = match processor.as_ref() {
+            Some(proc) => PacketDuration::Ms10
+                .frames(proc.render_format())?
+                .interleaved_samples(proc.render_format())?,
+            None => 0,
+        };
         Ok(Self {
             config,
             processor,
@@ -226,7 +232,7 @@ impl CapturePcmGraph {
             mapped_scratch: Vec::with_capacity(max_mapped_samples),
             resample_scratch: Vec::with_capacity(max_out_samples),
             quantum_scratch: vec![0.0; quantum_samples],
-            render_clamp_scratch: Vec::new(),
+            render_clamp_scratch: Vec::with_capacity(render_quantum_samples),
         })
     }
     /// Returns lifecycle state; a stopped graph cannot accept new PCM.
