@@ -358,6 +358,28 @@ impl ReceiveGraph {
     pub fn config(&self) -> ReceiveGraphConfig {
         self.config
     }
+    /// Atomically updates jitter buffer startup/FEC policy and inbound payload budget without
+    /// resetting active remote decoders or render mixer state.
+    pub fn update_policy(
+        &mut self,
+        jitter: JitterBufferConfig,
+        max_payload_bytes: usize,
+    ) -> AudioResult<()> {
+        if self.state != GraphState::Running {
+            return Err(AudioError::Cancelled);
+        }
+        let next = ReceiveGraphConfig {
+            jitter,
+            max_payload_bytes,
+            ..self.config
+        }
+        .validate()?;
+        for track in self.tracks.values() {
+            next.validate_stream(track.duration)?;
+        }
+        self.config = next;
+        Ok(())
+    }
     /// Enables detailed decoder/admission/render worker timing without resetting audio state.
     pub fn set_execution_profiling(&mut self, enabled: bool) {
         self.execution_profiling = enabled;
@@ -555,34 +577,23 @@ impl ReceiveGraph {
                 self.stats.late += 1;
                 return Ok(PacketOutcome::Late);
             }
-            track.decoder.reset()?;
-            track.packets.clear();
-            track.next = Some(sequence);
-            track.started = false;
-            track.first_arrival_ns = Some(arrival_ns);
-            self.stats.resynchronizations += 1;
+            resync_track(
+                &mut self.render,
+                &mut self.stats,
+                track,
+                sequence,
+                arrival_ns,
+            )?;
             outcome = PacketOutcome::Resynchronized;
-            track.rate.reset();
-            track.last_clock_sequence = None;
-            track.media_position = 0;
-            track.applied_clock_ppm = 0.0;
-            track.freeze_clock_until_ns = arrival_ns.saturating_add(500_000_000);
-            track.concealed_streak = 0;
         } else if distance > self.config.max_sequence_distance {
-            track.decoder.reset()?;
-            self.render.reset_source(track.registration)?;
-            track.packets.clear();
-            track.next = Some(sequence);
-            track.started = false;
-            track.first_arrival_ns = Some(arrival_ns);
-            self.stats.resynchronizations += 1;
+            resync_track(
+                &mut self.render,
+                &mut self.stats,
+                track,
+                sequence,
+                arrival_ns,
+            )?;
             outcome = PacketOutcome::Resynchronized;
-            track.rate.reset();
-            track.last_clock_sequence = None;
-            track.media_position = 0;
-            track.applied_clock_ppm = 0.0;
-            track.freeze_clock_until_ns = arrival_ns.saturating_add(500_000_000);
-            track.concealed_streak = 0;
         }
         track.consecutive_late = 0;
         track.last_late_sequence = None;
@@ -907,4 +918,27 @@ impl ReceiveGraph {
         self.render.abort();
         self.state = GraphState::Stopped;
     }
+}
+
+fn resync_track(
+    render: &mut RenderGraph,
+    stats: &mut ReceiveStats,
+    track: &mut Track,
+    sequence: u16,
+    arrival_ns: u64,
+) -> AudioResult<()> {
+    track.decoder.reset()?;
+    render.reset_source(track.registration)?;
+    track.packets.clear();
+    track.next = Some(sequence);
+    track.started = false;
+    track.first_arrival_ns = Some(arrival_ns);
+    stats.resynchronizations += 1;
+    track.rate.reset();
+    track.last_clock_sequence = None;
+    track.media_position = 0;
+    track.applied_clock_ppm = 0.0;
+    track.freeze_clock_until_ns = arrival_ns.saturating_add(500_000_000);
+    track.concealed_streak = 0;
+    Ok(())
 }

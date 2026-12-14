@@ -199,6 +199,7 @@ pub struct AudioSignalAnalyzer {
     config: AudioDiagnosticsConfig,
     previous_samples: Vec<Option<i64>>,
     true_peak_estimator: TruePeakEstimator,
+    true_peak_history_stale: bool,
     previous_sample_rate_hz: Option<u32>,
 }
 
@@ -209,6 +210,7 @@ impl AudioSignalAnalyzer {
             config,
             previous_samples: Vec::new(),
             true_peak_estimator: TruePeakEstimator::new(0),
+            true_peak_history_stale: false,
             previous_sample_rate_hz: None,
         }
     }
@@ -225,6 +227,7 @@ impl AudioSignalAnalyzer {
     pub fn reset_history(&mut self) {
         self.previous_samples.fill(None);
         self.true_peak_estimator.reset(self.previous_samples.len());
+        self.true_peak_history_stale = false;
         self.previous_sample_rate_hz = None;
     }
 
@@ -334,24 +337,27 @@ impl AudioSignalAnalyzer {
         let mut sum_squares = 0_u128;
         let threshold = u64::from(self.config.discontinuity_threshold_q15);
 
-        for (index, sample) in samples.iter().copied().enumerate() {
-            let q15 = (f64::from(sample) * 32_768.0)
-                .round()
-                .clamp(-f64::from(u32::MAX), f64::from(u32::MAX)) as i64;
-            let magnitude = q15.unsigned_abs().min(u64::from(u32::MAX));
-            let channel = index % channel_count;
-            peak_q15 = peak_q15.max(magnitude as u32);
-            sum_squares = sum_squares.saturating_add(u128::from(magnitude) * u128::from(magnitude));
-            if sample.abs() >= 1.0 {
-                full_scale_samples = full_scale_samples.saturating_add(1);
+        for frame in samples.chunks_exact(channel_count) {
+            for (channel, &sample) in frame.iter().enumerate() {
+                let q15 = (f64::from(sample) * 32_768.0)
+                    .round()
+                    .clamp(-f64::from(u32::MAX), f64::from(u32::MAX))
+                    as i64;
+                let magnitude = q15.unsigned_abs().min(u64::from(u32::MAX));
+                peak_q15 = peak_q15.max(magnitude as u32);
+                sum_squares =
+                    sum_squares.saturating_add(u128::from(magnitude) * u128::from(magnitude));
+                if sample.abs() >= 1.0 {
+                    full_scale_samples = full_scale_samples.saturating_add(1);
+                }
+                if threshold > 0
+                    && let Some(previous) = self.previous_samples[channel]
+                    && (q15 - previous).unsigned_abs() >= threshold
+                {
+                    discontinuity_candidates = discontinuity_candidates.saturating_add(1);
+                }
+                self.previous_samples[channel] = Some(q15);
             }
-            if threshold > 0
-                && let Some(previous) = self.previous_samples[channel]
-                && (q15 - previous).unsigned_abs() >= threshold
-            {
-                discontinuity_candidates = discontinuity_candidates.saturating_add(1);
-            }
-            self.previous_samples[channel] = Some(q15);
         }
 
         let rms_q15 = if samples.is_empty() {
@@ -447,6 +453,7 @@ impl AudioSignalAnalyzer {
         } else if self.previous_sample_rate_hz != Some(sample_rate_hz) {
             self.previous_samples.fill(None);
         }
+        self.true_peak_history_stale = true;
         self.previous_sample_rate_hz = Some(sample_rate_hz);
     }
 
@@ -456,9 +463,14 @@ impl AudioSignalAnalyzer {
         {
             self.previous_samples = vec![None; channels];
             self.true_peak_estimator.reset(channels);
+            self.true_peak_history_stale = false;
         } else if self.previous_sample_rate_hz != Some(sample_rate_hz) {
             self.previous_samples.fill(None);
             self.true_peak_estimator.reset(channels);
+            self.true_peak_history_stale = false;
+        } else if self.true_peak_history_stale {
+            self.true_peak_estimator.reset(channels);
+            self.true_peak_history_stale = false;
         }
         self.previous_sample_rate_hz = Some(sample_rate_hz);
     }

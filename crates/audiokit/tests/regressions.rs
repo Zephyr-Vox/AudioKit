@@ -948,3 +948,101 @@ fn render_graph_render_into_during_drain_decrements_remaining() {
     assert_eq!(graph.state(), GraphState::Stopped);
     assert_eq!(graph.drain_into(&mut out).unwrap(), 0);
 }
+
+/// Bug: `SampleRateEstimator::observe` accumulates `burst_deficit_ns` without decay or window
+/// rollover reset, causing any healthy fast clock (+400..+500 ppm) to cross the 30 ms burst
+/// threshold after ~60-75 s and repeatedly wipe its drift estimate back to `None`.
+#[test]
+fn sample_rate_estimator_healthy_fast_clock_never_falsely_resets() {
+    let mut est = SampleRateEstimator::new(48_000, 10_000).unwrap();
+    let mut pos = 0_u64;
+    let mut now = 0_u64;
+    // Healthy +450 ppm fast clock: 960 nominal samples (20 ms media) arrive every ~19.991 ms host.
+    let host_step_ns = (20_000_000.0_f64 / 1.000_45).round() as u64;
+    for step in 0..6_000_u64 {
+        est.observe(pos, now);
+        if step >= 600 {
+            let reading = est.estimate().unwrap_or_else(|| {
+                panic!("healthy +450 ppm clock falsely reset estimate to None at step {step}")
+            });
+            assert!(
+                (reading.drift_ppm - 450.0).abs() < 25.0,
+                "healthy +450 ppm clock drifted out of range at step {step}: {} ppm",
+                reading.drift_ppm
+            );
+        }
+        pos += 960;
+        now += host_step_ns;
+    }
+}
+
+/// Bug: `ReceiveGraph` late/backward resynchronization branch (`distance >= 0x8000`) resets the
+/// decoder and jitter queue but omits `self.render.reset_source(track.registration)`, leaking
+/// stale queued PCM from before the resync into subsequent render blocks.
+#[test]
+fn receive_graph_late_resync_resets_render_source_state() {
+    let reg = voice_reg(1);
+    let mut graph = ReceiveGraph::new(ReceiveGraphConfig {
+        jitter: JitterBufferConfig {
+            target_ms: 20,
+            in_band_fec: false,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    graph
+        .register(
+            reg,
+            Box::new(MockDecoder {
+                format: reg.format,
+                duration: PacketDuration::Ms20,
+            }),
+        )
+        .unwrap();
+
+    // Decode seq 0 (20 ms of loud 0.8 PCM), then render only 10 ms so 10 ms of stale loud PCM
+    // remains in RenderGraph's source FIFO while track.packets is now empty.
+    graph.push_packet(mock_pkt(reg, 0, 0, 0.8)).unwrap();
+    let mut half_block = [0.0_f32; 960]; // 10 ms stereo at 48 kHz
+    graph.render_into(&mut half_block, 20_000_000).unwrap();
+    assert!(
+        half_block.iter().any(|&s| s.abs() > 0.1),
+        "expected initial loud packet to render"
+    );
+
+    // Peer sequence restarts behind `next` (distance >= 0x8000) with advancing silent packets.
+    assert_eq!(
+        graph
+            .push_packet(mock_pkt(reg, 65_500, 30_000_000, 0.0))
+            .unwrap(),
+        PacketOutcome::Late
+    );
+    assert_eq!(
+        graph
+            .push_packet(mock_pkt(reg, 65_501, 50_000_000, 0.0))
+            .unwrap(),
+        PacketOutcome::Late
+    );
+    assert_eq!(
+        graph
+            .push_packet(mock_pkt(reg, 65_502, 70_000_000, 0.0))
+            .unwrap(),
+        PacketOutcome::Resynchronized
+    );
+
+    // Render right after resync: beyond the shared 2 ms (96-frame = 192-sample) master-limiter
+    // lookahead tail from the previous render call, stale 0.8 PCM from the source FIFO must be gone.
+    let mut post_resync = [0.0_f32; 960];
+    let metrics = graph.render_into(&mut post_resync, 90_000_000).unwrap();
+    let leaked_peak = post_resync[256..]
+        .iter()
+        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    assert!(
+        leaked_peak < 1e-4,
+        "late resync leaked stale pre-resync PCM from RenderGraph FIFO: peak={leaked_peak}"
+    );
+    assert!(
+        !metrics.sources.iter().any(|s| s.key == reg.key && s.active),
+        "late resync left stale active flag in RenderGraph source state"
+    );
+}

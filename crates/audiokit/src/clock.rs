@@ -145,8 +145,13 @@ impl SampleRateEstimator {
                     self.reset();
                     disturbed = true;
                 } else {
+                    // Leaky-bucket burst detector: permit legitimate steady clock drift beyond the
+                    // 5,000 ppm sanity ceiling (6,000 ppm headroom) and decay brief network jitter
+                    // with a 500 ms time constant, while still resetting on multi-packet bursts.
+                    let decay = (-(elapsed as f64) / 500_000_000.0).exp();
+                    let burst_excess_ns = media_ns - elapsed as f64 * 1.006;
                     self.burst_deficit_ns =
-                        (self.burst_deficit_ns + (media_ns - elapsed as f64)).max(0.0);
+                        (self.burst_deficit_ns * decay + burst_excess_ns).max(0.0);
                     if self.burst_deficit_ns > 30_000_000.0 {
                         self.reset();
                         disturbed = true;
@@ -189,6 +194,7 @@ impl SampleRateEstimator {
                 None
             };
             self.anchor = Some((position, host_ns));
+            self.burst_deficit_ns = 0.0;
         } else if self.estimate.is_none() && elapsed >= warmup_ns {
             // Fast cold-start estimate before the first full window completes; anchor stays put
             // so precision continues refining through the full `window_ns`.

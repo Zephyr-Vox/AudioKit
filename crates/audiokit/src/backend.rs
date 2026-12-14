@@ -119,6 +119,8 @@ pub trait PlaybackPort: Send {
     fn write(&mut self, pcm: &[f32]) -> AudioResult<SampleFrames>;
     /// Returns the device-consumed frame cursor; it includes underrun replacement samples.
     fn presented_frames(&self) -> SampleFrames;
+    /// Returns the currently queued, not-yet-consumed playback ring depth in per-channel frames.
+    fn queued_frames(&self) -> SampleFrames;
     /// Stops playback. The host selects drain versus abort before calling this operation.
     fn stop(&mut self) -> AudioResult<()>;
 }

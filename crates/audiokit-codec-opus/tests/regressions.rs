@@ -45,3 +45,24 @@ fn opus_other_profile_rejects_impossible_one_byte_budget() {
         "OpusProfile::Other accepted impossible 1-byte max_payload budget"
     );
 }
+
+/// Bug: `OpusEncoder::new` truncates the payload bitrate budget via kbps integer division before
+/// applying the 90% headroom factor, while `set_target_bitrate_bps` computes exact bps. At
+/// `max_payload = 178` bytes and `Ms20`, `64_000 bps` fits the 64_080 bps budget, so
+/// `set_target_bitrate_bps(64_000)` accepts it yet `OpusEncoder::new` rejects it (truncating to 63 kbps).
+#[test]
+fn opus_encoder_new_and_set_target_bitrate_agree_on_payload_budget() {
+    let cfg = OpusConfig {
+        voice_bitrate_kbps: 64,
+        ..OpusConfig::default()
+    };
+    let mut encoder = OpusEncoder::new(mono(), PacketDuration::Ms20, OpusProfile::Voice, cfg, 178)
+        .expect("178-byte 20 ms payload yields 64,080 bps budget (>= 64,000 bps voice minimum)");
+    encoder
+        .set_target_bitrate_bps(64_000)
+        .expect("set_target_bitrate_bps(64_000) must agree with OpusEncoder::new");
+    assert!(
+        encoder.set_target_bitrate_bps(64_081).is_err(),
+        "bitrate above 64,080 bps budget must still be rejected"
+    );
+}

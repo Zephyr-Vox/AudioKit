@@ -30,6 +30,7 @@ const OUTBOUND_CHANNEL_CAP: usize = 256;
 /// event handlers and async runtime tasks never wait on device I/O or DSP work.
 pub struct AudioEngine {
     host: Arc<dyn AudioHost>,
+    origin: Instant,
     cmd_tx: mpsc::SyncSender<EngineCommand>,
     inbound_tx: mpsc::SyncSender<InboundPacket>,
     outbound_rx: Option<mpsc::Receiver<OutboundPacket>>,
@@ -78,6 +79,7 @@ impl AudioEngine {
         let (outbound_tx, outbound_rx) = mpsc::sync_channel(OUTBOUND_CHANNEL_CAP);
         let telemetry = Arc::new(RwLock::new(session.telemetry()));
         let stop = Arc::new(AtomicBool::new(false));
+        let origin = Instant::now();
 
         let worker_host = Arc::clone(&host);
         let worker_telemetry = Arc::clone(&telemetry);
@@ -87,6 +89,7 @@ impl AudioEngine {
             .spawn(move || {
                 run_worker(
                     worker_host,
+                    origin,
                     session,
                     mic_handle,
                     playback_handle,
@@ -101,6 +104,7 @@ impl AudioEngine {
 
         Ok(Self {
             host,
+            origin,
             cmd_tx,
             inbound_tx,
             outbound_rx: Some(outbound_rx),
@@ -127,10 +131,25 @@ impl AudioEngine {
         self.cmd_tx.try_send(command).is_ok()
     }
 
+    /// Returns elapsed nanoseconds in this engine's monotonic clock epoch.
+    ///
+    /// Pass timestamps from this clock in [`InboundPacket::arrival_ns`], or pass `0` to have
+    /// [`Self::push_inbound_packet`] stamp arrival time automatically at network ingress.
+    pub fn now_ns(&self) -> u64 {
+        elapsed_ns(self.origin)
+    }
+
     /// Submits an inbound remote Opus packet without blocking the network task.
     ///
+    /// Stamps arrival time in the engine's monotonic clock epoch at ingress when `arrival_ns == 0`
+    /// or when a caller-supplied timestamp lies ahead of the engine's clock epoch.
+    ///
     /// Returns `false` if the bounded ingress queue is full or the worker has stopped.
-    pub fn push_inbound_packet(&self, packet: InboundPacket) -> bool {
+    pub fn push_inbound_packet(&self, mut packet: InboundPacket) -> bool {
+        let now = self.now_ns();
+        if packet.arrival_ns == 0 || packet.arrival_ns > now {
+            packet.arrival_ns = now;
+        }
         self.inbound_tx.try_send(packet).is_ok()
     }
 
@@ -165,6 +184,7 @@ impl Drop for AudioEngine {
 #[allow(clippy::too_many_arguments)]
 fn run_worker(
     host: Arc<dyn AudioHost>,
+    origin: Instant,
     mut session: VoiceSessionCore,
     mut mic: CaptureHandle,
     mut playback: PlaybackHandle,
@@ -174,11 +194,11 @@ fn run_worker(
     telemetry_out: Arc<RwLock<EngineTelemetry>>,
     stop: Arc<AtomicBool>,
 ) {
-    let origin = Instant::now();
     let mic_domain = ClockDomain::new(1).expect("nonzero mic clock domain");
     let desktop_domain = ClockDomain::new(2).expect("nonzero desktop clock domain");
     let mut desktop: Option<CaptureHandle> = None;
     let mut last_error: Option<String> = None;
+    let mut playback_healthy = true;
 
     let mut mic_read_buf = vec![0.0_f32; block_samples(mic.port.format(), 20)];
     let mut desktop_read_buf = Vec::<f32>::new();
@@ -203,6 +223,7 @@ fn run_worker(
             match cmd {
                 EngineCommand::UpdateSettings(next) => match session.update_settings(next) {
                     Ok(outcome) => {
+                        let mut cmd_err: Option<String> = None;
                         if outcome.reopen_input_device {
                             let preferred =
                                 AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Mono)
@@ -213,17 +234,21 @@ fn run_worker(
                                 CAPTURE_QUEUE_MS,
                                 mic_domain,
                             ) {
-                                Ok(new_mic) => {
-                                    let _ = mic.port.stop();
-                                    mic = new_mic;
-                                    mic_read_buf.resize(block_samples(mic.port.format(), 20), 0.0);
-                                    if let Err(err) =
-                                        session.set_mic_input_format(mic.port.format())
-                                    {
-                                        last_error = Some(err.to_string());
+                                Ok(mut new_mic) => {
+                                    match session.set_mic_input_format(new_mic.port.format()) {
+                                        Ok(()) => {
+                                            let _ = mic.port.stop();
+                                            mic = new_mic;
+                                            mic_read_buf
+                                                .resize(block_samples(mic.port.format(), 20), 0.0);
+                                        }
+                                        Err(err) => {
+                                            let _ = new_mic.port.stop();
+                                            cmd_err = Some(err.to_string());
+                                        }
                                     }
                                 }
-                                Err(err) => last_error = Some(err.to_string()),
+                                Err(err) => cmd_err = Some(err.to_string()),
                             }
                         }
                         if outcome.reopen_output_device {
@@ -236,27 +261,36 @@ fn run_worker(
                                 PLAYBACK_QUEUE_MS,
                                 PLAYBACK_PREBUFFER_MS,
                             ) {
-                                Ok(new_out) => {
-                                    let _ = playback.port.stop();
-                                    playback = new_out;
-                                    render_buf
-                                        .resize(block_samples(playback.port.format(), 10), 0.0);
-                                    ref_read_buf
-                                        .resize(block_samples(playback.port.format(), 20), 0.0);
-                                    pending_render.clear();
-                                    pending_offset = 0;
-                                    if let Some(ref_reader) = playback.reference.as_mut() {
-                                        while ref_reader.pop().is_some() {}
-                                    }
-                                    if let Err(err) =
-                                        session.set_playback_format(playback.port.format())
-                                    {
-                                        last_error = Some(err.to_string());
+                                Ok(mut new_out) => {
+                                    match session.set_playback_format(new_out.port.format()) {
+                                        Ok(()) => {
+                                            let _ = playback.port.stop();
+                                            playback = new_out;
+                                            playback_healthy = true;
+                                            render_buf.resize(
+                                                block_samples(playback.port.format(), 10),
+                                                0.0,
+                                            );
+                                            ref_read_buf.resize(
+                                                block_samples(playback.port.format(), 20),
+                                                0.0,
+                                            );
+                                            pending_render.clear();
+                                            pending_offset = 0;
+                                            if let Some(ref_reader) = playback.reference.as_mut() {
+                                                while ref_reader.pop().is_some() {}
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = new_out.port.stop();
+                                            cmd_err = Some(err.to_string());
+                                        }
                                     }
                                 }
-                                Err(err) => last_error = Some(err.to_string()),
+                                Err(err) => cmd_err = Some(err.to_string()),
                             }
                         }
+                        last_error = cmd_err;
                     }
                     Err(err) => last_error = Some(err.to_string()),
                 },
@@ -275,16 +309,18 @@ fn run_worker(
                     let preferred = AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Stereo)
                         .expect("valid format");
                     match open_desktop_stream(&host, target, preferred, desktop_domain) {
-                        Ok(handle) => {
-                            if let Some(mut old) = desktop.take() {
-                                let _ = old.port.stop();
-                            }
+                        Ok(mut handle) => {
                             let fmt = handle.port.format();
-                            desktop_read_buf.resize(block_samples(fmt, 20), 0.0);
                             if let Err(err) = session.start_desktop_capture(fmt) {
+                                let _ = handle.port.stop();
                                 last_error = Some(err.to_string());
                             } else {
+                                if let Some(mut old) = desktop.take() {
+                                    let _ = old.port.stop();
+                                }
+                                desktop_read_buf.resize(block_samples(fmt, 20), 0.0);
                                 desktop = Some(handle);
+                                last_error = None;
                             }
                         }
                         Err(err) => last_error = Some(err.to_string()),
@@ -324,8 +360,9 @@ fn run_worker(
         // 2. Drain inbound remote network packets.
         while let Ok(mut pkt) = inbound_rx.try_recv() {
             did_work = true;
-            if pkt.arrival_ns == 0 {
-                pkt.arrival_ns = origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            let now = elapsed_ns(origin);
+            if pkt.arrival_ns == 0 || pkt.arrival_ns > now {
+                pkt.arrival_ns = now;
             }
             if let Err(err) = session.push_remote_packet(&pkt) {
                 last_error = Some(err.to_string());
@@ -337,7 +374,9 @@ fn run_worker(
             let ref_samples = drain_reference_frames(ref_reader, &mut ref_read_buf);
             if ref_samples > 0 {
                 did_work = true;
-                let queue_ms = PLAYBACK_PREBUFFER_MS as u32;
+                let queued_frames = playback.port.queued_frames().get();
+                let play_sr = u64::from(playback.port.format().sample_rate_hz()).max(1);
+                let queue_ms = ((queued_frames * 1_000) / play_sr).min(500) as u32;
                 if let Err(err) =
                     session.feed_playback_reference(&ref_read_buf[..ref_samples], queue_ms)
                 {
@@ -382,43 +421,57 @@ fn run_worker(
             }
         }
 
-        // 6. Keep playback port fed without overflowing its bounded ring.
-        let out_channels = usize::from(playback.port.format().channels());
-        if pending_offset < pending_render.len() {
-            match playback.port.write(&pending_render[pending_offset..]) {
-                Ok(written) => {
-                    let written_samples = written.get() as usize * out_channels;
-                    if written_samples > 0 {
-                        did_work = true;
-                        pending_offset += written_samples;
-                        if pending_offset >= pending_render.len() {
-                            pending_render.clear();
-                            pending_offset = 0;
-                        }
-                    }
-                }
-                Err(err) => last_error = Some(err.to_string()),
-            }
-        }
-        if pending_offset >= pending_render.len() {
-            // Render a fresh 10 ms block and push it to playback; retain any backpressured suffix.
-            let now_ns = origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            match session.render_block(&mut render_buf, now_ns) {
-                Ok(()) => match playback.port.write(&render_buf) {
+        // 6. Pace playback rendering around the prebuffer watermark (20..30 ms) rather than
+        //    stuffing the entire 80 ms ring, minimizing latency and keeping AEC delay accurate.
+        if playback_healthy {
+            let out_fmt = playback.port.format();
+            let out_channels = usize::from(out_fmt.channels());
+            let low_water_frames =
+                u64::from(out_fmt.sample_rate_hz()) * u64::from(PLAYBACK_PREBUFFER_MS) / 1_000;
+            if pending_offset < pending_render.len() {
+                match playback.port.write(&pending_render[pending_offset..]) {
                     Ok(written) => {
                         let written_samples = written.get() as usize * out_channels;
                         if written_samples > 0 {
                             did_work = true;
-                        }
-                        if written_samples < render_buf.len() {
-                            pending_render.clear();
-                            pending_render.extend_from_slice(&render_buf[written_samples..]);
-                            pending_offset = 0;
+                            pending_offset += written_samples;
+                            if pending_offset >= pending_render.len() {
+                                pending_render.clear();
+                                pending_offset = 0;
+                            }
                         }
                     }
+                    Err(err) => {
+                        playback_healthy = false;
+                        last_error = Some(err.to_string());
+                    }
+                }
+            }
+            if playback_healthy
+                && pending_offset >= pending_render.len()
+                && playback.port.queued_frames().get() <= low_water_frames
+            {
+                let now_ns = elapsed_ns(origin);
+                match session.render_block(&mut render_buf, now_ns) {
+                    Ok(()) => match playback.port.write(&render_buf) {
+                        Ok(written) => {
+                            let written_samples = written.get() as usize * out_channels;
+                            if written_samples > 0 {
+                                did_work = true;
+                            }
+                            if written_samples < render_buf.len() {
+                                pending_render.clear();
+                                pending_render.extend_from_slice(&render_buf[written_samples..]);
+                                pending_offset = 0;
+                            }
+                        }
+                        Err(err) => {
+                            playback_healthy = false;
+                            last_error = Some(err.to_string());
+                        }
+                    },
                     Err(err) => last_error = Some(err.to_string()),
-                },
-                Err(err) => last_error = Some(err.to_string()),
+                }
             }
         }
 
@@ -445,6 +498,10 @@ fn run_worker(
     if let Some(mut desk) = desktop {
         let _ = desk.port.stop();
     }
+}
+
+fn elapsed_ns(origin: Instant) -> u64 {
+    origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 fn open_desktop_stream(

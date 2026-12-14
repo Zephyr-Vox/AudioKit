@@ -120,6 +120,13 @@ pub fn effective_config_for_payload(
     })
 }
 
+pub(crate) fn payload_bitrate_budget_bps(max_payload: usize, duration: PacketDuration) -> u64 {
+    // 10% reserves framing and VBR headroom; the encoder also receives the hard packet capacity,
+    // since averages are not bounds. Multiply before dividing so small budgets do not truncate
+    // whole kbps prematurely.
+    (max_payload as u128 * 8 * 1_000 * 90 / (u128::from(duration.milliseconds()) * 100)) as u64
+}
+
 pub(crate) fn effective_bitrate(
     requested: u16,
     minimum: u16,
@@ -131,11 +138,9 @@ pub(crate) fn effective_bitrate(
             "Opus payload budget must be 1..=4000 bytes".into(),
         ));
     }
-    // bytes * 8 / milliseconds is kbit/s. 10% reserves framing and VBR headroom;
-    // the encoder also receives the hard packet capacity, since averages are not bounds.
-    let budget = (max_payload as u128 * 8 / u128::from(duration.milliseconds())) * 90 / 100;
-    let rate = u128::from(requested).min(budget);
-    if rate < u128::from(minimum) {
+    let budget_kbps = payload_bitrate_budget_bps(max_payload, duration) / 1_000;
+    let rate = u64::from(requested).min(budget_kbps);
+    if rate < u64::from(minimum) {
         return Err(AudioError::Unsupported(format!(
             "Opus packet budget at {} ms and {max_payload} payload bytes cannot meet the {minimum} kbps stream minimum",
             duration.milliseconds()

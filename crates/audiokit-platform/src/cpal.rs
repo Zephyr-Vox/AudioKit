@@ -596,6 +596,9 @@ impl PlaybackPort for CpalPlayback {
     fn presented_frames(&self) -> SampleFrames {
         SampleFrames::new(self.telemetry.snapshot().device_frames)
     }
+    fn queued_frames(&self) -> SampleFrames {
+        SampleFrames::new(self.writer.queued_frames() as u64)
+    }
     fn stop(&mut self) -> AudioResult<()> {
         self.stream.take();
         self.telemetry.stop();

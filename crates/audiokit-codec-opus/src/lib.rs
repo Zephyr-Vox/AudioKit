@@ -156,8 +156,7 @@ impl OpusEncoder {
                 ));
             }
         };
-        let budget =
-            self.max_payload as u64 * 8 * 1000 / u64::from(self.duration.milliseconds()) * 90 / 100;
+        let budget = config::payload_bitrate_budget_bps(self.max_payload, self.duration);
         if !(u32::from(minimum) * 1000..=u32::from(maximum) * 1000).contains(&bits_per_second)
             || u64::from(bits_per_second) > budget
         {

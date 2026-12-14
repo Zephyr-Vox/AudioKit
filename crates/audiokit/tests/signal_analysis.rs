@@ -87,3 +87,33 @@ fn true_peak_history_is_independent_of_worker_block_size() {
         .unwrap();
     assert_eq!(actual, expected);
 }
+
+/// Bug: switching `AudioSignalAnalyzer` from detailed (`observe_f32_frame`) to fast
+/// (`observe_f32_frame_fast`) and back leaves stale samples in `TruePeakEstimator`'s FIR history,
+/// reporting a bogus true-peak spike on subsequent pure silence.
+#[test]
+fn toggling_detailed_and_fast_analysis_resets_stale_true_peak_history() {
+    let mut analyzer = AudioSignalAnalyzer::new(AudioDiagnosticsConfig::default());
+    let loud: Vec<f32> = (0..128)
+        .map(|i| if i % 2 == 0 { 0.9 } else { -0.9 })
+        .collect();
+    let first = analyzer.observe_f32_frame(&loud, 48_000, 1).unwrap();
+    assert!(first.true_peak_q15 > 25_000);
+
+    // Run fast analysis over 20 ms of pure silence, then re-enable detailed true-peak analysis.
+    let silence_long = vec![0.0_f32; 960];
+    let fast = analyzer
+        .observe_f32_frame_fast(&silence_long, 48_000, 1)
+        .unwrap();
+    assert_eq!(fast.peak_q15, 0);
+
+    let silence_short = vec![0.0_f32; 64];
+    let resumed = analyzer
+        .observe_f32_frame(&silence_short, 48_000, 1)
+        .unwrap();
+    assert_eq!(
+        resumed.true_peak_q15, 0,
+        "re-enabling detailed analysis leaked stale FIR true-peak history: {}",
+        resumed.true_peak_q15
+    );
+}

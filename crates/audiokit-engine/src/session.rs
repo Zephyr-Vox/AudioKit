@@ -6,9 +6,10 @@ use crate::config::{
 };
 use crate::cue::CueMixer;
 use audiokit::activity::{ActivityConfig, ActivityDetector};
-use audiokit::backend::VoiceProcessor;
+use audiokit::backend::{AudioEncoder, VoiceProcessor};
 use audiokit::channel::map_channels_into;
-use audiokit::graph::capture::{CaptureGraph, CaptureGraphConfig};
+use audiokit::graph::capture::{CaptureGraph, CaptureGraphConfig, CaptureGraphStats};
+use audiokit::graph::capture_pcm::{CapturePcmConfig, CapturePcmGraph};
 use audiokit::graph::receive::{
     JitterBufferConfig, PacketOutcome, ReceiveGraph, ReceiveGraphConfig,
 };
@@ -77,7 +78,16 @@ pub struct VoiceSessionCore {
     playback_format: AudioFormat,
     aec_reference_format: AudioFormat,
 
-    mic_capture: CaptureGraph,
+    mic_frontend: CapturePcmGraph,
+    mic_encoder: OpusEncoder,
+    mic_packet_samples: usize,
+    mic_packet_fifo: VecDeque<f32>,
+    mic_packet_pcm: Vec<f32>,
+    mic_packet_buffer: Vec<u8>,
+    mic_tx_active: bool,
+    mic_encoded_frames: u64,
+    mic_packets: u64,
+    mic_encoding_ns: u64,
     mic_seq: u16,
     mic_input_gain: SourceGainSmoother,
     mic_gate_gain: SourceGainSmoother,
@@ -85,6 +95,7 @@ pub struct VoiceSessionCore {
     mic_vad_dbfs: Option<f32>,
     local_speaking: bool,
     mic_scratch: Vec<f32>,
+    mic_post_scratch: Vec<f32>,
 
     desktop_input_format: Option<AudioFormat>,
     desktop_capture: Option<CaptureGraph>,
@@ -119,7 +130,8 @@ impl VoiceSessionCore {
     ) -> Result<Self, EngineError> {
         settings.validate()?;
         let aec_reference_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Stereo)?;
-        let mic_capture = build_mic_capture(mic_input_format, aec_reference_format, &settings)?;
+        let mic_frontend = build_mic_frontend(mic_input_format, aec_reference_format, &settings)?;
+        let (mic_encoder, mic_packet_samples) = build_mic_encoder(&settings)?;
         let mut receive = build_receive_graph(playback_format, &settings)?;
         register_cue_source(&mut receive, playback_format)?;
 
@@ -139,7 +151,16 @@ impl VoiceSessionCore {
             mic_input_format,
             playback_format,
             aec_reference_format,
-            mic_capture,
+            mic_frontend,
+            mic_encoder,
+            mic_packet_samples,
+            mic_packet_fifo: VecDeque::with_capacity(mic_packet_samples.saturating_mul(4)),
+            mic_packet_pcm: vec![0.0; mic_packet_samples],
+            mic_packet_buffer: vec![0; 4000],
+            mic_tx_active: false,
+            mic_encoded_frames: 0,
+            mic_packets: 0,
+            mic_encoding_ns: 0,
             mic_seq: 0,
             mic_input_gain: SourceGainSmoother::default(),
             mic_gate_gain: SourceGainSmoother::default(),
@@ -147,6 +168,7 @@ impl VoiceSessionCore {
             mic_vad_dbfs: None,
             local_speaking: false,
             mic_scratch: Vec::with_capacity(4800),
+            mic_post_scratch: Vec::with_capacity(4800),
             desktop_input_format: None,
             desktop_capture: None,
             desktop_seq: 0,
@@ -191,27 +213,49 @@ impl VoiceSessionCore {
 
     /// Rebinds the microphone capture pipeline after reopening a new input hardware device.
     pub fn set_mic_input_format(&mut self, format: AudioFormat) -> Result<(), EngineError> {
-        self.mic_capture = build_mic_capture(format, self.aec_reference_format, &self.settings)?;
+        let frontend = build_mic_frontend(format, self.aec_reference_format, &self.settings)?;
+        self.mic_frontend = frontend;
         self.mic_input_format = format;
         self.mic_input_gain = SourceGainSmoother::default();
         Ok(())
     }
 
     /// Rebinds the receive/render pipeline after reopening a new output hardware device.
+    ///
+    /// When the new output device negotiates the same [`AudioFormat`], existing remote Opus
+    /// decoders and mix tracks are preserved cleanly without dropouts while Sonora AEC3 and the
+    /// playback reference FIFO are reset for the changed acoustic path.
     pub fn set_playback_format(&mut self, format: AudioFormat) -> Result<(), EngineError> {
-        let mut receive = build_receive_graph(format, &self.settings)?;
-        register_cue_source(&mut receive, format)?;
-        let ref_mapped_fmt = AudioFormat::new(format.sample_rate_hz(), ChannelLayout::Stereo)?;
-        self.ref_resampler = ContinuousResampler::new(
-            ref_mapped_fmt,
-            self.aec_reference_format,
-            10,
-            ResamplerConfig::default(),
-        )?;
+        let new_mic_frontend = if self.settings.dsp.aec_enabled {
+            Some(build_mic_frontend(
+                self.mic_input_format,
+                self.aec_reference_format,
+                &self.settings,
+            )?)
+        } else {
+            None
+        };
+
+        if format != self.playback_format {
+            let mut receive = build_receive_graph(format, &self.settings)?;
+            register_cue_source(&mut receive, format)?;
+            let ref_mapped_fmt = AudioFormat::new(format.sample_rate_hz(), ChannelLayout::Stereo)?;
+            let ref_resampler = ContinuousResampler::new(
+                ref_mapped_fmt,
+                self.aec_reference_format,
+                10,
+                ResamplerConfig::default(),
+            )?;
+            self.receive = receive;
+            self.ref_resampler = ref_resampler;
+            self.playback_format = format;
+            self.cue_mixer = CueMixer::new(format);
+        }
+
+        if let Some(frontend) = new_mic_frontend {
+            self.mic_frontend = frontend;
+        }
         self.ref_fifo.clear();
-        self.receive = receive;
-        self.playback_format = format;
-        self.cue_mixer = CueMixer::new(format);
         Ok(())
     }
 
@@ -247,26 +291,30 @@ impl VoiceSessionCore {
         Ok(out)
     }
 
-    /// Applies updated settings, hot-applying gains/mute/deafen/VAD/PTT/bitrate without glitches
-    /// and rebuilding only affected sub-graphs when DSP topology or ptime changes.
+    /// Applies updated settings atomically, hot-applying gains/mute/deafen/VAD/PTT/bitrate and
+    /// receive jitter policy without glitches and rebuilding only affected sub-graphs when DSP
+    /// topology or packet framing changes. On error, previous settings and DSP state remain intact.
     pub fn update_settings(
         &mut self,
         next: EngineAudioSettings,
     ) -> Result<SettingsUpdateOutcome, EngineError> {
         next.validate()?;
-        let prev = self.settings.clone();
+        let prev = &self.settings;
         let mut outcome = SettingsUpdateOutcome {
             reopen_input_device: prev.input_device_id != next.input_device_id,
             reopen_output_device: prev.output_device_id != next.output_device_id,
             ..Default::default()
         };
 
-        if prev.input_mode != next.input_mode {
-            self.mic_vad = build_vad_detector(next.input_mode)?;
-        }
+        // 1. Validate and build all fallible replacements before mutating any state on `self`.
+        let new_mic_vad = if vad_params_changed(prev.input_mode, next.input_mode) {
+            Some(build_vad_detector(next.input_mode)?)
+        } else {
+            None
+        };
 
-        let needs_mic_rebuild = prev.dsp != next.dsp
-            || prev.opus_ptime != next.opus_ptime
+        let needs_mic_frontend_rebuild = prev.dsp != next.dsp;
+        let needs_mic_encoder_rebuild = prev.opus_ptime != next.opus_ptime
             || prev.opus.in_band_fec != next.opus.in_band_fec
             || prev.opus.expected_packet_loss_percent != next.opus.expected_packet_loss_percent
             || prev.max_payload_bytes != next.max_payload_bytes;
@@ -274,36 +322,123 @@ impl VoiceSessionCore {
             || prev.opus.in_band_fec != next.opus.in_band_fec
             || prev.opus.expected_packet_loss_percent != next.opus.expected_packet_loss_percent
             || prev.max_payload_bytes != next.max_payload_bytes;
+        let needs_receive_policy_update = prev.jitter_target_ms != next.jitter_target_ms
+            || prev.opus.in_band_fec != next.opus.in_band_fec
+            || prev.max_payload_bytes != next.max_payload_bytes;
 
-        self.settings = next;
-
-        if needs_mic_rebuild {
-            self.mic_capture = build_mic_capture(
+        let new_mic_frontend = if needs_mic_frontend_rebuild {
+            Some(build_mic_frontend(
                 self.mic_input_format,
                 self.aec_reference_format,
-                &self.settings,
+                &next,
+            )?)
+        } else {
+            None
+        };
+        let new_mic_encoder = if needs_mic_encoder_rebuild {
+            Some(build_mic_encoder(&next)?)
+        } else {
+            None
+        };
+        let new_desktop_capture = match (self.desktop_input_format, needs_desktop_rebuild) {
+            (Some(desktop_fmt), true) => Some(build_desktop_capture(desktop_fmt, &next)?),
+            _ => None,
+        };
+
+        let voice_bitrate_update = if new_mic_encoder.is_none()
+            && prev.opus.voice_bitrate_kbps != next.opus.voice_bitrate_kbps
+        {
+            let effective = audiokit_codec_opus::effective_config_for_payload(
+                next.opus,
+                next.max_payload_bytes,
+                next.opus_ptime,
+                false,
             )?;
-            outcome.rebuilt_mic_capture = true;
-        } else if prev.opus.voice_bitrate_kbps != self.settings.opus.voice_bitrate_kbps {
-            let bps = u32::from(self.settings.opus.voice_bitrate_kbps) * 1_000;
-            let _ = self.mic_capture.set_target_bitrate_bps(bps);
+            Some(u32::from(effective.voice_bitrate_kbps) * 1_000)
+        } else {
+            None
+        };
+        let desktop_bitrate_update = if self.desktop_capture.is_some()
+            && new_desktop_capture.is_none()
+            && prev.opus.desktop_bitrate_kbps != next.opus.desktop_bitrate_kbps
+        {
+            let effective = audiokit_codec_opus::effective_config_for_payload(
+                next.opus,
+                next.max_payload_bytes,
+                next.opus_ptime,
+                true,
+            )?;
+            Some(u32::from(effective.desktop_bitrate_kbps) * 1_000)
+        } else {
+            None
+        };
+
+        // 2. Apply atomic ReceiveGraph policy update before committing any state.
+        let prev_receive_policy = (
+            JitterBufferConfig {
+                target_ms: prev.jitter_target_ms,
+                in_band_fec: prev.opus.in_band_fec,
+            },
+            prev.max_payload_bytes,
+        );
+        if needs_receive_policy_update {
+            self.receive.update_policy(
+                JitterBufferConfig {
+                    target_ms: next.jitter_target_ms,
+                    in_band_fec: next.opus.in_band_fec,
+                },
+                next.max_payload_bytes,
+            )?;
         }
 
-        if let Some(desktop_fmt) = self.desktop_input_format {
-            if needs_desktop_rebuild {
-                self.desktop_capture = Some(build_desktop_capture(desktop_fmt, &self.settings)?);
-                outcome.rebuilt_desktop_capture = true;
-            } else if prev.opus.desktop_bitrate_kbps != self.settings.opus.desktop_bitrate_kbps
+        // 3. Apply live bitrate updates (validated against payload budget above) before commit,
+        //    rolling back ReceiveGraph policy if the codec rejects a live bitrate update.
+        let bitrate_result: AudioResult<()> = (|| {
+            if let Some(bps) = voice_bitrate_update {
+                self.mic_encoder.set_target_bitrate_bps(bps)?;
+            }
+            if let Some(bps) = desktop_bitrate_update
                 && let Some(cap) = self.desktop_capture.as_mut()
             {
-                let bps = u32::from(self.settings.opus.desktop_bitrate_kbps) * 1_000;
-                let _ = cap.set_target_bitrate_bps(bps);
+                cap.set_target_bitrate_bps(bps)?;
             }
+            Ok(())
+        })();
+        if let Err(err) = bitrate_result {
+            if needs_receive_policy_update {
+                let _ = self
+                    .receive
+                    .update_policy(prev_receive_policy.0, prev_receive_policy.1);
+            }
+            return Err(err.into());
         }
 
-        if prev.output_gain != self.settings.output_gain
-            || prev.speaker_deafened != self.settings.speaker_deafened
-        {
+        // 4. Commit all validated state transitions atomically.
+        let gains_changed =
+            prev.output_gain != next.output_gain || prev.speaker_deafened != next.speaker_deafened;
+
+        if let Some(vad) = new_mic_vad {
+            self.mic_vad = vad;
+        }
+        if let Some(frontend) = new_mic_frontend {
+            self.mic_frontend = frontend;
+            outcome.rebuilt_mic_capture = true;
+        }
+        if let Some((encoder, packet_samples)) = new_mic_encoder {
+            self.mic_encoder = encoder;
+            self.mic_packet_samples = packet_samples;
+            self.mic_packet_fifo.clear();
+            self.mic_packet_pcm.resize(packet_samples, 0.0);
+            self.mic_tx_active = false;
+            outcome.rebuilt_mic_capture = true;
+        }
+        if let Some(desktop_cap) = new_desktop_capture {
+            self.desktop_capture = Some(desktop_cap);
+            outcome.rebuilt_desktop_capture = true;
+        }
+        self.settings = next;
+
+        if gains_changed {
             self.sync_all_remote_gains();
         }
         Ok(outcome)
@@ -318,7 +453,7 @@ impl VoiceSessionCore {
 
     /// Dynamically updates outbound Opus voice bitrate in bits/second without resetting codec state.
     pub fn set_voice_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
-        self.mic_capture.set_target_bitrate_bps(bits_per_second)
+        self.mic_encoder.set_target_bitrate_bps(bits_per_second)
     }
 
     /// Dynamically updates outbound Opus desktop bitrate in bits/second without resetting state.
@@ -370,8 +505,9 @@ impl VoiceSessionCore {
         self.cue_mixer.enqueue(cue, gain)
     }
 
-    /// Processes one native microphone capture block through input gain, VAD/PTT/mute smooth gate,
-    /// Sonora APM, and Opus encoding, delivering encoded voice packets via `on_packet`.
+    /// Processes one native microphone capture block through input gain, Sonora APM, post-APM
+    /// VAD/PTT/mute smooth gate, and demand-driven Opus encoding, delivering encoded voice packets
+    /// via `on_packet`.
     pub fn process_mic_capture<F>(
         &mut self,
         native_pcm: &[f32],
@@ -401,54 +537,106 @@ impl VoiceSessionCore {
             )
             .map_err(|e| AudioError::Processing(e.to_string()))?;
 
-        let vad_active = self
-            .mic_vad
-            .observe(&self.mic_scratch, channels, sample_rate)?;
-        let env_db = self.mic_vad.envelope_dbfs();
-        self.mic_vad_dbfs = env_db.is_finite().then_some(env_db as f32);
+        // Always feed live mic PCM through the resample + Sonora APM frontend so AEC3, HPF, and
+        // NS stay converged even while muted or gated off.
+        self.mic_frontend
+            .push_native_into(&self.mic_scratch, &mut self.mic_post_scratch)?;
 
-        let gate_open = !self.settings.mic_muted
-            && match self.settings.input_mode {
-                InputMode::VoiceActivity { .. } => vad_active,
-                InputMode::PushToTalk { active } => active,
-                InputMode::AlwaysOn => true,
-            };
-        self.local_speaking = gate_open;
+        if !self.mic_post_scratch.is_empty() {
+            let vad_active =
+                self.mic_vad
+                    .observe(&self.mic_post_scratch, 1, CODEC_SAMPLE_RATE_HZ)?;
+            let env_db = self.mic_vad.envelope_dbfs();
+            self.mic_vad_dbfs = env_db.is_finite().then_some(env_db as f32);
 
-        let target_gate = if gate_open { 1.0 } else { 0.0 };
-        let was_audible = self.mic_gate_gain.current_gain() > 0.0;
-        self.mic_gate_gain
-            .apply_interleaved(
-                &mut self.mic_scratch,
-                channels,
-                sample_rate,
-                target_gate,
-                MixConfig {
-                    fade_ms: GATE_FADE_MS,
-                },
-            )
-            .map_err(|e| AudioError::Processing(e.to_string()))?;
-        let still_audible = self.mic_gate_gain.current_gain() > 0.0;
-        let emit_packets = gate_open || was_audible || still_audible;
+            let gate_open = !self.settings.mic_muted
+                && match self.settings.input_mode {
+                    InputMode::VoiceActivity { .. } => vad_active,
+                    InputMode::PushToTalk { active } => active,
+                    InputMode::AlwaysOn => true,
+                };
+            self.local_speaking = gate_open;
 
-        let ptime = self.settings.opus_ptime;
-        let seq = &mut self.mic_seq;
-        self.mic_capture
-            .push_native_with(&self.mic_scratch, |pkt| {
-                if emit_packets {
-                    let s = *seq;
-                    *seq = seq.wrapping_add(1);
-                    on_packet(OutboundPacket {
-                        kind: StreamKind::Voice,
-                        sequence: s,
-                        duration: ptime,
-                        sample_position: pkt.sample_position,
-                        payload: pkt.payload.to_vec(),
-                    });
+            let target_gate = if gate_open { 1.0 } else { 0.0 };
+            let was_audible = self.mic_gate_gain.current_gain() > 0.0;
+            self.mic_gate_gain
+                .apply_interleaved(
+                    &mut self.mic_post_scratch,
+                    1,
+                    CODEC_SAMPLE_RATE_HZ,
+                    target_gate,
+                    MixConfig {
+                        fade_ms: GATE_FADE_MS,
+                    },
+                )
+                .map_err(|e| AudioError::Processing(e.to_string()))?;
+            let still_audible = self.mic_gate_gain.current_gain() > 0.0;
+
+            if gate_open || was_audible || still_audible {
+                self.mic_tx_active = true;
+                self.mic_packet_fifo
+                    .extend(self.mic_post_scratch.iter().copied());
+                self.drain_mic_packets(&mut on_packet)?;
+            }
+
+            // Flush Opus algorithmic lookahead and any partial packet remainder once the smooth
+            // gate ramp reaches zero so the remote tail decays cleanly, then pause Opus encoding.
+            if self.mic_tx_active && !gate_open && !still_audible {
+                let lookahead = self.mic_encoder.lookahead().map_or(0, |f| f.get() as usize);
+                if lookahead > 0 {
+                    self.mic_packet_fifo
+                        .extend(std::iter::repeat_n(0.0, lookahead));
                 }
-                Ok(())
-            })?;
+                let rem = self.mic_packet_fifo.len() % self.mic_packet_samples;
+                if rem != 0 {
+                    self.mic_packet_fifo
+                        .extend(std::iter::repeat_n(0.0, self.mic_packet_samples - rem));
+                }
+                self.drain_mic_packets(&mut on_packet)?;
+                self.mic_tx_active = false;
+            }
+        }
+
         self.last_capture_cpu_us = started.elapsed().as_micros() as u64;
+        Ok(())
+    }
+
+    fn drain_mic_packets<F>(&mut self, on_packet: &mut F) -> Result<(), EngineError>
+    where
+        F: FnMut(OutboundPacket),
+    {
+        let ptime = self.settings.opus_ptime;
+        let max_payload = self.settings.max_payload_bytes;
+        while self.mic_packet_fifo.len() >= self.mic_packet_samples {
+            for slot in &mut self.mic_packet_pcm {
+                *slot = self.mic_packet_fifo.pop_front().expect("complete packet");
+            }
+            let enc_started = Instant::now();
+            let len = self.mic_encoder.encode_into(
+                &self.mic_packet_pcm,
+                &mut self.mic_packet_buffer[..max_payload],
+            )?;
+            self.mic_encoding_ns = self
+                .mic_encoding_ns
+                .saturating_add(enc_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+            if len == 0 || len > max_payload {
+                return Err(EngineError::Audio(AudioError::Processing(
+                    "invalid encoded voice packet length".into(),
+                )));
+            }
+            let sample_position = self.mic_encoded_frames;
+            self.mic_encoded_frames += self.mic_packet_samples as u64;
+            self.mic_packets += 1;
+            let seq = self.mic_seq;
+            self.mic_seq = self.mic_seq.wrapping_add(1);
+            on_packet(OutboundPacket {
+                kind: StreamKind::Voice,
+                sequence: seq,
+                duration: ptime,
+                sample_position,
+                payload: self.mic_packet_buffer[..len].to_vec(),
+            });
+        }
         Ok(())
     }
 
@@ -541,7 +729,7 @@ impl VoiceSessionCore {
             for slot in &mut self.ref_quantum_scratch {
                 *slot = self.ref_fifo.pop_front().expect("complete ref quantum");
             }
-            self.mic_capture
+            self.mic_frontend
                 .analyze_render(&self.ref_quantum_scratch, delay_ms)?;
         }
         Ok(())
@@ -623,6 +811,20 @@ impl VoiceSessionCore {
 
     /// Captures a latest-only telemetry snapshot suitable for UI speaking rings and diagnostics.
     pub fn telemetry(&self) -> EngineTelemetry {
+        let frontend = self.mic_frontend.statistics();
+        let capture_stats = CaptureGraphStats {
+            input_frames: frontend.input_frames,
+            encoded_frames: self.mic_encoded_frames,
+            packets: self.mic_packets,
+            resampler_eof_padding_frames: frontend.resampler_eof_padding_frames,
+            processing_eof_padding_frames: frontend.processing_eof_padding_frames,
+            packet_eof_padding_frames: 0,
+            processing_execution_ns: frontend.processing_execution_ns,
+            encoding_execution_ns: self.mic_encoding_ns,
+            resampler_delay_frames: frontend.resampler_delay_frames,
+            processing_delay_frames: frontend.processing_delay_frames,
+            encoder_lookahead_frames: self.mic_encoder.lookahead().map(|f| f.get()),
+        };
         EngineTelemetry {
             local_speaking: self.local_speaking,
             local_input_dbfs: self.mic_vad_dbfs,
@@ -630,8 +832,8 @@ impl VoiceSessionCore {
             capture_cpu_us: self.last_capture_cpu_us,
             render_cpu_us: self.last_render_cpu_us,
             receive_stats: self.receive.statistics(),
-            capture_stats: self.mic_capture.statistics(),
-            aec_stats: self.mic_capture.processor_statistics().unwrap_or_default(),
+            capture_stats,
+            aec_stats: self.mic_frontend.processor_statistics().unwrap_or_default(),
             capture_port: None,
             playback_port: None,
             desktop_port: None,
@@ -687,19 +889,31 @@ fn build_vad_detector(mode: InputMode) -> Result<ActivityDetector, EngineError> 
     Ok(ActivityDetector::new(config)?)
 }
 
-fn build_mic_capture(
+fn vad_params_changed(prev: InputMode, next: InputMode) -> bool {
+    match (prev, next) {
+        (
+            InputMode::VoiceActivity {
+                enter_dbfs: a_in,
+                exit_dbfs: a_out,
+                hangover_ms: a_hang,
+            },
+            InputMode::VoiceActivity {
+                enter_dbfs: b_in,
+                exit_dbfs: b_out,
+                hangover_ms: b_hang,
+            },
+        ) => a_in != b_in || a_out != b_out || a_hang != b_hang,
+        (_, InputMode::VoiceActivity { .. }) => true,
+        _ => false,
+    }
+}
+
+fn build_mic_frontend(
     input_format: AudioFormat,
     aec_reference_format: AudioFormat,
     settings: &EngineAudioSettings,
-) -> Result<CaptureGraph, EngineError> {
+) -> Result<CapturePcmGraph, EngineError> {
     let codec_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Mono)?;
-    let encoder = OpusEncoder::new(
-        codec_format,
-        settings.opus_ptime,
-        OpusProfile::Voice,
-        settings.opus,
-        settings.max_payload_bytes,
-    )?;
     let processor: Option<Box<dyn VoiceProcessor>> = if settings.dsp.is_bypass() {
         None
     } else {
@@ -710,17 +924,32 @@ fn build_mic_capture(
             settings.dsp.to_sonora_options(),
         )?))
     };
-    Ok(CaptureGraph::new(
-        CaptureGraphConfig {
+    Ok(CapturePcmGraph::new(
+        CapturePcmConfig {
             input_format,
+            output_format: codec_format,
             kind: StreamKind::Voice,
             resampler: ResamplerConfig::default(),
             max_ingress_ms: 100,
-            max_payload_bytes: settings.max_payload_bytes,
         },
-        Box::new(encoder),
         processor,
     )?)
+}
+
+fn build_mic_encoder(settings: &EngineAudioSettings) -> Result<(OpusEncoder, usize), EngineError> {
+    let codec_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Mono)?;
+    let encoder = OpusEncoder::new(
+        codec_format,
+        settings.opus_ptime,
+        OpusProfile::Voice,
+        settings.opus,
+        settings.max_payload_bytes,
+    )?;
+    let packet_samples = settings
+        .opus_ptime
+        .frames(codec_format)?
+        .interleaved_samples(codec_format)?;
+    Ok((encoder, packet_samples))
 }
 
 fn build_desktop_capture(
