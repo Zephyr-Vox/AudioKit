@@ -1430,3 +1430,139 @@ fn hybrid_rnn_vad_rejects_stationary_room_noise_and_detects_voiced_speech() {
         "hybrid RNN-VAD failed to close after speech ended"
     );
 }
+
+#[test]
+fn remove_remote_source_preserves_local_mute_and_gain_across_rejoin() {
+    let tx_settings = EngineAudioSettings {
+        input_mode: InputMode::AlwaysOn,
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut sender = VoiceSessionCore::new(mono_48k(), stereo_48k(), tx_settings).unwrap();
+    let tone = sine(48_000, 1, 480, 440.0, 0.35);
+    let mut encoded = Vec::new();
+    for _ in 0..30 {
+        sender
+            .process_mic_capture(&tone, |pkt| encoded.push(pkt))
+            .unwrap();
+    }
+    assert!(
+        encoded.len() >= 10,
+        "expected >= 10 encoded voice packets, got {}",
+        encoded.len()
+    );
+
+    let mut receiver =
+        VoiceSessionCore::new(mono_48k(), stereo_48k(), EngineAudioSettings::default()).unwrap();
+    let muted_peer = remote_key(101, 1);
+    let quiet_peer = remote_key(102, 1);
+    let default_peer = remote_key(103, 1);
+
+    receiver
+        .set_remote_source_gain(muted_peer, 1.0, true)
+        .unwrap();
+    receiver
+        .set_remote_source_gain(quiet_peer, 0.25, false)
+        .unwrap();
+
+    let feed_and_measure_peak =
+        |rx: &mut VoiceSessionCore, key: SourceKey, epoch: u64, start_ns: u64| -> f32 {
+            let mut render = vec![0.0_f32; 960]; // 10 ms stereo @ 48 kHz
+            let mut peak = 0.0_f32;
+            for (idx, pkt) in encoded.iter().take(10).enumerate() {
+                let arrival = start_ns + (idx as u64) * 20_000_000;
+                rx.push_remote_packet(&InboundPacket {
+                    source: key,
+                    epoch: StreamEpoch(epoch),
+                    sequence: pkt.sequence,
+                    duration: pkt.duration,
+                    kind: StreamKind::Voice,
+                    arrival_ns: arrival,
+                    payload: pkt.payload.clone(),
+                })
+                .unwrap();
+                for sub in 0..2 {
+                    rx.render_block(&mut render, arrival + sub * 10_000_000)
+                        .unwrap();
+                    for &s in &render {
+                        peak = peak.max(s.abs());
+                    }
+                }
+            }
+            peak
+        };
+
+    // 1. Muted peer joins -> leaves (`remove_remote_source`) -> rejoins: must remain completely silent.
+    let muted_first_peak = feed_and_measure_peak(&mut receiver, muted_peer, 1, 0);
+    assert!(
+        muted_first_peak < 1e-4,
+        "muted peer leaked audio on initial join: peak={muted_first_peak}"
+    );
+    receiver.remove_remote_source(muted_peer);
+    let muted_rejoin_peak = feed_and_measure_peak(&mut receiver, muted_peer, 2, 300_000_000);
+    assert!(
+        muted_rejoin_peak < 1e-4,
+        "muted peer unmuted after remove_remote_source + rejoin: peak={muted_rejoin_peak}"
+    );
+    receiver.remove_remote_source(muted_peer);
+
+    // 2. Peer with custom 25% gain leaves and rejoins: must remain attenuated relative to 100% peer.
+    let quiet_first_peak = feed_and_measure_peak(&mut receiver, quiet_peer, 1, 600_000_000);
+    receiver.remove_remote_source(quiet_peer);
+    let quiet_rejoin_peak = feed_and_measure_peak(&mut receiver, quiet_peer, 2, 900_000_000);
+    receiver.remove_remote_source(quiet_peer);
+
+    let default_peak = feed_and_measure_peak(&mut receiver, default_peer, 1, 1_200_000_000);
+    assert!(
+        quiet_first_peak > 0.01 && quiet_rejoin_peak > 0.01,
+        "expected audible 25% peer audio, got first={quiet_first_peak}, rejoin={quiet_rejoin_peak}"
+    );
+    assert!(
+        quiet_rejoin_peak < default_peak * 0.5,
+        "custom 25% gain was reset after remove_remote_source + rejoin: quiet={quiet_rejoin_peak}, default={default_peak}"
+    );
+
+    // 3. Default-gain peer (not stored in `remote_gains` override map) still obeys global deafen.
+    let deafened = EngineAudioSettings {
+        speaker_deafened: true,
+        ..EngineAudioSettings::default()
+    };
+    receiver.update_settings(deafened).unwrap();
+    // Drain smooth-gain ramp (~50 ms) then verify silence.
+    let mut render = vec![0.0_f32; 960];
+    let mut tail_peak = 0.0_f32;
+    for (idx, pkt) in encoded.iter().take(10).enumerate() {
+        let arrival = 1_500_000_000 + (idx as u64) * 20_000_000;
+        receiver
+            .push_remote_packet(&InboundPacket {
+                source: default_peer,
+                epoch: StreamEpoch(1),
+                sequence: pkt.sequence.wrapping_add(10),
+                duration: pkt.duration,
+                kind: StreamKind::Voice,
+                arrival_ns: arrival,
+                payload: pkt.payload.clone(),
+            })
+            .unwrap();
+        for sub in 0..2 {
+            receiver
+                .render_block(&mut render, arrival + sub * 10_000_000)
+                .unwrap();
+            if idx >= 5 {
+                for &s in &render {
+                    tail_peak = tail_peak.max(s.abs());
+                }
+            }
+        }
+    }
+    assert!(
+        tail_peak < 1e-4,
+        "default-gain peer failed to mute under speaker_deafened: peak={tail_peak}"
+    );
+}

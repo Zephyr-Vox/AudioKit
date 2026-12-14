@@ -642,28 +642,31 @@ impl VoiceSessionCore {
                 "invalid remote source gain".into(),
             ));
         }
-        self.remote_gains.insert(
-            key,
-            RemoteGainState {
-                gain,
-                locally_muted,
-            },
-        );
-        let effective = self.effective_remote_gain(RemoteGainState {
+        let state = RemoteGainState {
             gain,
             locally_muted,
-        });
+        };
+        if !locally_muted && (gain - 1.0).abs() <= f32::EPSILON {
+            self.remote_gains.remove(&key);
+        } else {
+            self.remote_gains.insert(key, state);
+        }
+        let effective = self.effective_remote_gain(state);
         if self.receive.track_epoch(key).is_some() {
             self.receive.set_gain(key, effective)?;
         }
         Ok(())
     }
 
-    /// Removes a remote source immediately from playback and gain tables.
+    /// Removes a remote source immediately from playback while preserving any configured
+    /// per-source gain/mute override so a participant who leaves and rejoins retains their mix
+    /// policy.
     pub fn remove_remote_source(&mut self, key: SourceKey) {
-        self.remote_gains.remove(&key);
         self.remote_kinds.remove(&key);
         self.receive.remove_source(key);
+        self.active_remote_sources.retain(|&k| k != key);
+        self.active_voice_sources.retain(|&k| k != key);
+        self.active_desktop_sources.retain(|&k| k != key);
     }
 
     /// Enqueues a decoded UI sound cue into the `StreamKind::Other` mix bus.
@@ -956,7 +959,11 @@ impl VoiceSessionCore {
                 Box::new(decoder),
             )?;
             self.remote_kinds.insert(packet.source, packet.kind);
-            let gain_state = *self.remote_gains.entry(packet.source).or_default();
+            let gain_state = self
+                .remote_gains
+                .get(&packet.source)
+                .copied()
+                .unwrap_or_default();
             let effective = self.effective_remote_gain(gain_state);
             self.receive.set_gain(packet.source, effective)?;
         }
@@ -1075,10 +1082,10 @@ impl VoiceSessionCore {
     }
 
     fn sync_all_remote_gains(&mut self) {
-        let keys: Vec<(SourceKey, RemoteGainState)> =
-            self.remote_gains.iter().map(|(&k, &v)| (k, v)).collect();
-        for (key, state) in keys {
+        let keys: Vec<SourceKey> = self.remote_kinds.keys().copied().collect();
+        for key in keys {
             if self.receive.track_epoch(key).is_some() {
+                let state = self.remote_gains.get(&key).copied().unwrap_or_default();
                 let effective = self.effective_remote_gain(state);
                 let _ = self.receive.set_gain(key, effective);
             }
