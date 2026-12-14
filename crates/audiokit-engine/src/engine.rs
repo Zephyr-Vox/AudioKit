@@ -22,6 +22,13 @@ const PLAYBACK_QUEUE_MS: u16 = 80;
 const PLAYBACK_PREBUFFER_MS: u16 = 20;
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const STANDBY_PLAYBACK_IDLE_GRACE: Duration = Duration::from_millis(500);
+const DEVICE_REOPEN_BACKOFFS: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+    Duration::from_millis(4_000),
+];
 const COMMAND_CHANNEL_CAP: usize = 128;
 const INBOUND_CHANNEL_CAP: usize = 512;
 const OUTBOUND_CHANNEL_CAP: usize = 256;
@@ -314,6 +321,8 @@ fn run_worker(mut ctx: WorkerContext) {
     let mut last_error: Option<String> = None;
     let mut mic_healthy = ctx.mic.is_some();
     let mut playback_healthy = ctx.playback.is_some();
+    let mut mic_reopen: Option<DeviceReopenState> = None;
+    let mut playback_reopen: Option<DeviceReopenState> = None;
     let mut standby_idle_since: Option<Instant> = None;
 
     let mut mic_read_buf = ctx
@@ -368,6 +377,8 @@ fn run_worker(mut ctx: WorkerContext) {
             match cmd {
                 EngineCommand::AttachSession => {
                     standby_idle_since = None;
+                    mic_reopen = None;
+                    playback_reopen = None;
                     let mut playback_ok = ctx.playback.is_some() && playback_healthy;
                     if !playback_ok {
                         match open_and_bind_playback(
@@ -395,49 +406,20 @@ fn run_worker(mut ctx: WorkerContext) {
                         let listen_only = if ctx.mic.is_some() && mic_healthy {
                             false
                         } else {
-                            let preferred =
-                                AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Mono)
-                                    .expect("valid format");
-                            match ctx.host.open_microphone(
-                                ctx.session.settings().input_device_id.as_deref(),
-                                preferred,
-                                CAPTURE_QUEUE_MS,
+                            match open_and_bind_mic(
+                                &ctx.host,
+                                &mut ctx.session,
                                 mic_domain,
+                                &mut mic_read_buf,
                             ) {
-                                Ok(mut new_mic) => {
-                                    match ctx.session.set_mic_input_format(new_mic.port.format()) {
-                                        Ok(()) => {
-                                            if let Some(mut old) = ctx.mic.replace(new_mic) {
-                                                let _ = old.port.stop();
-                                            }
-                                            mic_read_buf.resize(
-                                                block_samples(
-                                                    ctx.mic
-                                                        .as_ref()
-                                                        .expect("mic installed")
-                                                        .port
-                                                        .format(),
-                                                    20,
-                                                ),
-                                                0.0,
-                                            );
-                                            mic_healthy = true;
-                                            false
-                                        }
-                                        Err(err) => {
-                                            let _ = new_mic.port.stop();
-                                            let reason = err.to_string();
-                                            last_error = Some(reason.clone());
-                                            emit_event(
-                                                &ctx.sink,
-                                                EngineEvent::CaptureDegraded { reason },
-                                            );
-                                            true
-                                        }
+                                Ok(new_mic) => {
+                                    if let Some(mut old) = ctx.mic.replace(new_mic) {
+                                        let _ = old.port.stop();
                                     }
+                                    mic_healthy = true;
+                                    false
                                 }
-                                Err(err) => {
-                                    let reason = err.to_string();
+                                Err(reason) => {
                                     last_error = Some(reason.clone());
                                     emit_event(&ctx.sink, EngineEvent::CaptureDegraded { reason });
                                     true
@@ -456,6 +438,8 @@ fn run_worker(mut ctx: WorkerContext) {
                     }
                 }
                 EngineCommand::DetachSession => {
+                    mic_reopen = None;
+                    playback_reopen = None;
                     if let Some(mut old_mic) = ctx.mic.take() {
                         let _ = old_mic.port.stop();
                     }
@@ -485,75 +469,56 @@ fn run_worker(mut ctx: WorkerContext) {
                 EngineCommand::UpdateSettings(next) => match ctx.session.update_settings(next) {
                     Ok(outcome) => {
                         let mut cmd_err: Option<String> = None;
-                        if outcome.reopen_input_device
-                            && matches!(ctx.lifecycle, EngineLifecycleState::Active { .. })
-                        {
-                            let preferred =
-                                AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Mono)
-                                    .expect("valid format");
-                            match ctx.host.open_microphone(
-                                ctx.session.settings().input_device_id.as_deref(),
-                                preferred,
-                                CAPTURE_QUEUE_MS,
-                                mic_domain,
-                            ) {
-                                Ok(mut new_mic) => {
-                                    match ctx.session.set_mic_input_format(new_mic.port.format()) {
-                                        Ok(()) => {
-                                            if let Some(mut old) = ctx.mic.replace(new_mic) {
-                                                let _ = old.port.stop();
-                                            }
-                                            mic_healthy = true;
-                                            mic_read_buf.resize(
-                                                block_samples(
-                                                    ctx.mic
-                                                        .as_ref()
-                                                        .expect("mic installed")
-                                                        .port
-                                                        .format(),
-                                                    20,
-                                                ),
-                                                0.0,
-                                            );
-                                            if ctx.lifecycle
-                                                != (EngineLifecycleState::Active {
-                                                    listen_only: false,
-                                                })
-                                            {
-                                                ctx.lifecycle = EngineLifecycleState::Active {
-                                                    listen_only: false,
-                                                };
-                                                emit_event(
-                                                    &ctx.sink,
-                                                    EngineEvent::LifecycleChanged(ctx.lifecycle),
-                                                );
-                                            }
+                        if outcome.reopen_input_device {
+                            mic_reopen = None;
+                            if matches!(ctx.lifecycle, EngineLifecycleState::Active { .. }) {
+                                match open_and_bind_mic(
+                                    &ctx.host,
+                                    &mut ctx.session,
+                                    mic_domain,
+                                    &mut mic_read_buf,
+                                ) {
+                                    Ok(new_mic) => {
+                                        if let Some(mut old) = ctx.mic.replace(new_mic) {
+                                            let _ = old.port.stop();
                                         }
-                                        Err(err) => {
-                                            let _ = new_mic.port.stop();
-                                            cmd_err = Some(err.to_string());
+                                        mic_healthy = true;
+                                        if ctx.lifecycle
+                                            != (EngineLifecycleState::Active { listen_only: false })
+                                        {
+                                            ctx.lifecycle =
+                                                EngineLifecycleState::Active { listen_only: false };
+                                            emit_event(
+                                                &ctx.sink,
+                                                EngineEvent::LifecycleChanged(ctx.lifecycle),
+                                            );
                                         }
                                     }
+                                    Err(err) => cmd_err = Some(err),
                                 }
-                                Err(err) => cmd_err = Some(err.to_string()),
                             }
                         }
-                        if outcome.reopen_output_device && ctx.playback.is_some() {
-                            match open_and_bind_playback(
-                                &ctx.host,
-                                &mut ctx.session,
-                                &mut render_buf,
-                                &mut ref_read_buf,
-                                &mut pending_render,
-                                &mut pending_offset,
-                            ) {
-                                Ok(new_out) => {
-                                    if let Some(mut old) = ctx.playback.replace(new_out) {
-                                        let _ = old.port.stop();
+                        if outcome.reopen_output_device {
+                            playback_reopen = None;
+                            if ctx.playback.is_some()
+                                || matches!(ctx.lifecycle, EngineLifecycleState::Active { .. })
+                            {
+                                match open_and_bind_playback(
+                                    &ctx.host,
+                                    &mut ctx.session,
+                                    &mut render_buf,
+                                    &mut ref_read_buf,
+                                    &mut pending_render,
+                                    &mut pending_offset,
+                                ) {
+                                    Ok(new_out) => {
+                                        if let Some(mut old) = ctx.playback.replace(new_out) {
+                                            let _ = old.port.stop();
+                                        }
+                                        playback_healthy = true;
                                     }
-                                    playback_healthy = true;
+                                    Err(err) => cmd_err = Some(err),
                                 }
-                                Err(err) => cmd_err = Some(err),
                             }
                         }
                         if let Some(ref err) = cmd_err {
@@ -655,7 +620,8 @@ fn run_worker(mut ctx: WorkerContext) {
                 }
                 EngineCommand::PlayCue { cue, gain } => {
                     standby_idle_since = None;
-                    if ctx.playback.is_none() {
+                    if ctx.playback.is_none() || !playback_healthy {
+                        playback_reopen = None;
                         match open_and_bind_playback(
                             &ctx.host,
                             &mut ctx.session,
@@ -665,7 +631,9 @@ fn run_worker(mut ctx: WorkerContext) {
                             &mut pending_offset,
                         ) {
                             Ok(new_out) => {
-                                ctx.playback = Some(new_out);
+                                if let Some(mut old) = ctx.playback.replace(new_out) {
+                                    let _ = old.port.stop();
+                                }
                                 playback_healthy = true;
                             }
                             Err(err) => {
@@ -693,6 +661,181 @@ fn run_worker(mut ctx: WorkerContext) {
                         let msg = err.to_string();
                         last_error = Some(msg.clone());
                         emit_event(&ctx.sink, EngineEvent::Error(msg));
+                    }
+                }
+                EngineCommand::ReopenDevice(direction) => match direction {
+                    EngineDeviceDirection::Input => {
+                        mic_reopen = None;
+                        if matches!(ctx.lifecycle, EngineLifecycleState::Active { .. }) {
+                            match open_and_bind_mic(
+                                &ctx.host,
+                                &mut ctx.session,
+                                mic_domain,
+                                &mut mic_read_buf,
+                            ) {
+                                Ok(new_mic) => {
+                                    if let Some(mut old) = ctx.mic.replace(new_mic) {
+                                        let _ = old.port.stop();
+                                    }
+                                    mic_healthy = true;
+                                    if playback_healthy {
+                                        last_error = None;
+                                    }
+                                    let next_state =
+                                        EngineLifecycleState::Active { listen_only: false };
+                                    if ctx.lifecycle != next_state {
+                                        ctx.lifecycle = next_state;
+                                        emit_event(
+                                            &ctx.sink,
+                                            EngineEvent::LifecycleChanged(next_state),
+                                        );
+                                    }
+                                }
+                                Err(reason) => {
+                                    if let Some(mut old) = ctx.mic.take() {
+                                        let _ = old.port.stop();
+                                    }
+                                    mic_healthy = false;
+                                    ctx.session.clear_capture_activity();
+                                    last_error = Some(reason.clone());
+                                    emit_event(&ctx.sink, EngineEvent::CaptureDegraded { reason });
+                                    let next_state =
+                                        EngineLifecycleState::Active { listen_only: true };
+                                    if ctx.lifecycle != next_state {
+                                        ctx.lifecycle = next_state;
+                                        emit_event(
+                                            &ctx.sink,
+                                            EngineEvent::LifecycleChanged(next_state),
+                                        );
+                                    }
+                                }
+                            }
+                            force_telemetry = true;
+                        }
+                    }
+                    EngineDeviceDirection::Output => {
+                        playback_reopen = None;
+                        if ctx.playback.is_some()
+                            || matches!(ctx.lifecycle, EngineLifecycleState::Active { .. })
+                        {
+                            match open_and_bind_playback(
+                                &ctx.host,
+                                &mut ctx.session,
+                                &mut render_buf,
+                                &mut ref_read_buf,
+                                &mut pending_render,
+                                &mut pending_offset,
+                            ) {
+                                Ok(new_out) => {
+                                    if let Some(mut old) = ctx.playback.replace(new_out) {
+                                        let _ = old.port.stop();
+                                    }
+                                    playback_healthy = true;
+                                    if mic_healthy
+                                        || matches!(
+                                            ctx.lifecycle,
+                                            EngineLifecycleState::Active { listen_only: true }
+                                        )
+                                    {
+                                        last_error = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    last_error = Some(err.clone());
+                                    emit_event(&ctx.sink, EngineEvent::Error(err));
+                                }
+                            }
+                            force_telemetry = true;
+                        }
+                    }
+                    EngineDeviceDirection::DesktopLoopback => {}
+                },
+            }
+        }
+
+        // 1.5. Bounded automatic hardware recovery after mid-call `DeviceLost`.
+        if matches!(ctx.lifecycle, EngineLifecycleState::Active { .. }) {
+            let now = Instant::now();
+            if let Some(mut retry) = playback_reopen
+                && now >= retry.next_at
+            {
+                did_work = true;
+                match open_and_bind_playback(
+                    &ctx.host,
+                    &mut ctx.session,
+                    &mut render_buf,
+                    &mut ref_read_buf,
+                    &mut pending_render,
+                    &mut pending_offset,
+                ) {
+                    Ok(new_out) => {
+                        if let Some(mut old) = ctx.playback.replace(new_out) {
+                            let _ = old.port.stop();
+                        }
+                        playback_healthy = true;
+                        playback_reopen = None;
+                        if mic_healthy
+                            || matches!(
+                                ctx.lifecycle,
+                                EngineLifecycleState::Active { listen_only: true }
+                            )
+                        {
+                            last_error = None;
+                        }
+                        force_telemetry = true;
+                    }
+                    Err(err) => {
+                        last_error = Some(err.clone());
+                        if retry.advance() {
+                            playback_reopen = Some(retry);
+                        } else {
+                            playback_reopen = None;
+                            emit_event(&ctx.sink, EngineEvent::Error(err));
+                            force_telemetry = true;
+                        }
+                    }
+                }
+            }
+            if let Some(mut retry) = mic_reopen
+                && now >= retry.next_at
+            {
+                did_work = true;
+                match open_and_bind_mic(
+                    &ctx.host,
+                    &mut ctx.session,
+                    mic_domain,
+                    &mut mic_read_buf,
+                ) {
+                    Ok(new_mic) => {
+                        if let Some(mut old) = ctx.mic.replace(new_mic) {
+                            let _ = old.port.stop();
+                        }
+                        mic_healthy = true;
+                        mic_reopen = None;
+                        if playback_healthy {
+                            last_error = None;
+                        }
+                        let next_state = EngineLifecycleState::Active { listen_only: false };
+                        if ctx.lifecycle != next_state {
+                            ctx.lifecycle = next_state;
+                            emit_event(&ctx.sink, EngineEvent::LifecycleChanged(next_state));
+                        }
+                        force_telemetry = true;
+                    }
+                    Err(reason) => {
+                        last_error = Some(reason.clone());
+                        if retry.advance() {
+                            mic_reopen = Some(retry);
+                        } else {
+                            mic_reopen = None;
+                            emit_event(&ctx.sink, EngineEvent::CaptureDegraded { reason });
+                            let next_state = EngineLifecycleState::Active { listen_only: true };
+                            if ctx.lifecycle != next_state {
+                                ctx.lifecycle = next_state;
+                                emit_event(&ctx.sink, EngineEvent::LifecycleChanged(next_state));
+                            }
+                            force_telemetry = true;
+                        }
                     }
                 }
             }
@@ -735,6 +878,7 @@ fn run_worker(mut ctx: WorkerContext) {
         }
 
         // 4. Read available microphone frames and emit encoded voice packets.
+        let mut mic_lost_reason: Option<String> = None;
         if mic_healthy && let Some(mic) = ctx.mic.as_mut() {
             match mic.port.read_into(&mut mic_read_buf) {
                 Ok(Some(read)) => {
@@ -758,20 +902,28 @@ fn run_worker(mut ctx: WorkerContext) {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    mic_healthy = false;
-                    ctx.session.clear_capture_activity();
-                    let reason = err.to_string();
-                    last_error = Some(reason.clone());
-                    emit_event(
-                        &ctx.sink,
-                        EngineEvent::DeviceLost {
-                            direction: EngineDeviceDirection::Input,
-                            reason,
-                        },
-                    );
-                    force_telemetry = true;
+                    mic_lost_reason = Some(err.to_string());
                 }
             }
+        }
+        if let Some(reason) = mic_lost_reason {
+            if let Some(mut dead) = ctx.mic.take() {
+                let _ = dead.port.stop();
+            }
+            mic_healthy = false;
+            ctx.session.clear_capture_activity();
+            if matches!(ctx.lifecycle, EngineLifecycleState::Active { .. }) {
+                mic_reopen = Some(DeviceReopenState::schedule_first());
+            }
+            last_error = Some(reason.clone());
+            emit_event(
+                &ctx.sink,
+                EngineEvent::DeviceLost {
+                    direction: EngineDeviceDirection::Input,
+                    reason,
+                },
+            );
+            force_telemetry = true;
         }
 
         // 5. Read available desktop loopback frames and emit encoded desktop packets.
@@ -818,12 +970,22 @@ fn run_worker(mut ctx: WorkerContext) {
 
         // 6. Pace playback rendering around the prebuffer watermark (20..30 ms) rather than
         //    stuffing the entire 80 ms ring, minimizing latency and keeping AEC delay accurate.
+        let mut playback_lost_reason: Option<String> = None;
         if playback_healthy && let Some(play) = ctx.playback.as_mut() {
+            let port_snap = play.telemetry.snapshot();
+            if port_snap.error_code != 0 || port_snap.stopped {
+                // Detect callback-side stream failure even when the playback ring is full and
+                // stalled (meaning `queued_frames > low_water_frames` would otherwise skip writes).
+                playback_lost_reason = Some(format!(
+                    "audio playback stream lost (error_code={}, stopped={})",
+                    port_snap.error_code, port_snap.stopped
+                ));
+            }
             let out_fmt = play.port.format();
             let out_channels = usize::from(out_fmt.channels());
             let low_water_frames =
                 u64::from(out_fmt.sample_rate_hz()) * u64::from(PLAYBACK_PREBUFFER_MS) / 1_000;
-            if pending_offset < pending_render.len() {
+            if playback_lost_reason.is_none() && pending_offset < pending_render.len() {
                 match play.port.write(&pending_render[pending_offset..]) {
                     Ok(written) => {
                         let written_samples = written.get() as usize * out_channels;
@@ -837,17 +999,7 @@ fn run_worker(mut ctx: WorkerContext) {
                         }
                     }
                     Err(err) => {
-                        playback_healthy = false;
-                        let reason = err.to_string();
-                        last_error = Some(reason.clone());
-                        emit_event(
-                            &ctx.sink,
-                            EngineEvent::DeviceLost {
-                                direction: EngineDeviceDirection::Output,
-                                reason,
-                            },
-                        );
-                        force_telemetry = true;
+                        playback_lost_reason = Some(err.to_string());
                     }
                 }
             }
@@ -855,7 +1007,8 @@ fn run_worker(mut ctx: WorkerContext) {
                 EngineLifecycleState::Active { .. } => true,
                 EngineLifecycleState::Standby => ctx.session.has_active_cue_audio(),
             };
-            if playback_healthy
+            if playback_lost_reason.is_none()
+                && playback_healthy
                 && should_render_more
                 && pending_offset >= pending_render.len()
                 && play.port.queued_frames().get() <= low_water_frames
@@ -875,22 +1028,32 @@ fn run_worker(mut ctx: WorkerContext) {
                             }
                         }
                         Err(err) => {
-                            playback_healthy = false;
-                            let reason = err.to_string();
-                            last_error = Some(reason.clone());
-                            emit_event(
-                                &ctx.sink,
-                                EngineEvent::DeviceLost {
-                                    direction: EngineDeviceDirection::Output,
-                                    reason,
-                                },
-                            );
-                            force_telemetry = true;
+                            playback_lost_reason = Some(err.to_string());
                         }
                     },
                     Err(err) => last_error = Some(err.to_string()),
                 }
             }
+        }
+        if let Some(reason) = playback_lost_reason {
+            if let Some(mut dead) = ctx.playback.take() {
+                let _ = dead.port.stop();
+            }
+            playback_healthy = false;
+            pending_render.clear();
+            pending_offset = 0;
+            if matches!(ctx.lifecycle, EngineLifecycleState::Active { .. }) {
+                playback_reopen = Some(DeviceReopenState::schedule_first());
+            }
+            last_error = Some(reason.clone());
+            emit_event(
+                &ctx.sink,
+                EngineEvent::DeviceLost {
+                    direction: EngineDeviceDirection::Output,
+                    reason,
+                },
+            );
+            force_telemetry = true;
         }
 
         // Release lazy Standby playback stream cleanly once UI sound cues finish and idle grace elapses.
@@ -954,6 +1117,54 @@ fn run_worker(mut ctx: WorkerContext) {
     if let Some(mut desk) = desktop.take() {
         let _ = desk.port.stop();
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeviceReopenState {
+    attempt: usize,
+    next_at: Instant,
+}
+
+impl DeviceReopenState {
+    fn schedule_first() -> Self {
+        Self {
+            attempt: 0,
+            next_at: Instant::now() + DEVICE_REOPEN_BACKOFFS[0],
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        self.attempt += 1;
+        if let Some(&delay) = DEVICE_REOPEN_BACKOFFS.get(self.attempt) {
+            self.next_at = Instant::now() + delay;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn open_and_bind_mic(
+    host: &Arc<dyn AudioHost>,
+    session: &mut VoiceSessionCore,
+    mic_domain: ClockDomain,
+    mic_read_buf: &mut Vec<f32>,
+) -> Result<CaptureHandle, String> {
+    let preferred = AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Mono).expect("valid");
+    let mut new_mic = host
+        .open_microphone(
+            session.settings().input_device_id.as_deref(),
+            preferred,
+            CAPTURE_QUEUE_MS,
+            mic_domain,
+        )
+        .map_err(|e| e.to_string())?;
+    if let Err(err) = session.set_mic_input_format(new_mic.port.format()) {
+        let _ = new_mic.port.stop();
+        return Err(err.to_string());
+    }
+    mic_read_buf.resize(block_samples(new_mic.port.format(), 20), 0.0);
+    Ok(new_mic)
 }
 
 fn open_and_bind_playback(

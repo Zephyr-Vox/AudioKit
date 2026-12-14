@@ -379,6 +379,9 @@ pub enum EngineCommand {
     SetVoiceBitrateBps(u32),
     /// Dynamically updates outbound Opus desktop audio bitrate in bits/second (congestion control).
     SetDesktopBitrateBps(u32),
+    /// Forces immediate reopening of the configured input or output audio hardware stream (for
+    /// example after an OS hot-plug or default-device change where the device ID remained `None`).
+    ReopenDevice(EngineDeviceDirection),
 }
 
 /// Latest-only diagnostic and speaking-activity projection exported by [`crate::AudioEngine`].

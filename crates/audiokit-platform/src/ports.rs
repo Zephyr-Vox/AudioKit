@@ -356,6 +356,10 @@ impl PlaybackEgress {
     pub fn format(&self) -> AudioFormat {
         self.format
     }
+    /// Returns shared PCM-free port telemetry.
+    pub fn telemetry(&self) -> Arc<PortTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
 }
 
 /// Creates playback plus actual-consumed-reference ports. No AEC work runs in callbacks.

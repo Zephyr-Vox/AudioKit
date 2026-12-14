@@ -1603,3 +1603,245 @@ fn playback_reference_44100_sinc_overshoot_clamps_for_sonora_aec() {
         .process_mic_capture(&mic, |_| {})
         .expect("mic capture after 44.1 kHz AEC reference");
 }
+
+#[test]
+fn mic_and_playback_auto_recover_after_mid_call_device_lost() {
+    use audiokit_engine::{EngineDeviceDirection, EngineEvent, EngineLifecycleState};
+
+    let host = Arc::new(VirtualAudioHost::new());
+    let sink = RecordingSink::new();
+    let settings = EngineAudioSettings {
+        input_mode: InputMode::AlwaysOn,
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut engine =
+        AudioEngine::start_standby_with_host(Arc::clone(&host) as _, settings, Some(sink.clone()))
+            .unwrap();
+    assert!(engine.send_command(EngineCommand::AttachSession));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && engine.telemetry().lifecycle != (EngineLifecycleState::Active { listen_only: false })
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mic_in_1 = host.take_mic_ingress().expect("initial virtual mic");
+    let spk_out_1 = host
+        .take_playback_egress()
+        .expect("initial virtual playback");
+
+    // 1. Simulate mid-call microphone loss and verify bounded automatic reopen.
+    mic_in_1.telemetry().fail(2);
+    let reopen_mic_deadline = Instant::now() + Duration::from_secs(2);
+    let mut mic_in_2 = None;
+    while Instant::now() < reopen_mic_deadline {
+        if let Some(next) = host.take_mic_ingress() {
+            mic_in_2 = Some(next);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut mic_in_2 = mic_in_2.expect("engine should automatically reopen mic after DeviceLost");
+    assert!(sink.events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        EngineEvent::DeviceLost {
+            direction: EngineDeviceDirection::Input,
+            ..
+        }
+    )));
+
+    // Feeding audio into the reopened mic must resume outbound packet transmission.
+    let before_pkts = sink.outbound.lock().unwrap().len();
+    let tone = sine(48_000, 1, 480, 440.0, 0.25);
+    let resume_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < resume_deadline && sink.outbound.lock().unwrap().len() <= before_pkts {
+        mic_in_2.begin_callback();
+        for &s in &tone {
+            mic_in_2.push(&[s], None, CaptureFlags::default());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sink.outbound.lock().unwrap().len() > before_pkts,
+        "reopened microphone failed to resume outbound voice packets"
+    );
+
+    // 2. Simulate mid-call playback loss and verify bounded automatic reopen.
+    spk_out_1.telemetry().fail(3);
+    let reopen_out_deadline = Instant::now() + Duration::from_secs(2);
+    let mut spk_out_2 = None;
+    while Instant::now() < reopen_out_deadline {
+        if let Some(next) = host.take_playback_egress() {
+            spk_out_2 = Some(next);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut spk_out_2 =
+        spk_out_2.expect("engine should automatically reopen playback after DeviceLost");
+    assert!(sink.events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        EngineEvent::DeviceLost {
+            direction: EngineDeviceDirection::Output,
+            ..
+        }
+    )));
+
+    // Confirm the reopened playback stream receives rendered blocks cleanly.
+    let cue = cue_from_vec(48_000, 2, sine(48_000, 2, 2_400, 660.0, 0.35));
+    assert!(engine.send_command(EngineCommand::PlayCue { cue, gain: 1.0 }));
+    let mut peak = 0.0_f32;
+    let cue_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cue_deadline && peak < 0.05 {
+        spk_out_2.begin_callback();
+        for _ in 0..480 {
+            let f = spk_out_2.next_frame(None);
+            peak = peak.max(f.samples[0].abs()).max(f.samples[1].abs());
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        peak > 0.05,
+        "reopened playback stream did not render cue audio, peak={peak}"
+    );
+    engine.stop();
+}
+
+struct ToggleableMicHost {
+    inner: VirtualAudioHost,
+    mic_available: std::sync::atomic::AtomicBool,
+}
+
+impl AudioHost for ToggleableMicHost {
+    fn list_devices(&self) -> Result<Vec<audiokit_engine::DeviceDescriptor>, audiokit_engine::AudioHostError> {
+        self.inner.list_devices()
+    }
+    fn desktop_capabilities(&self) -> audiokit_engine::DesktopCaptureCapabilities {
+        self.inner.desktop_capabilities()
+    }
+    fn open_microphone(
+        &self,
+        device_id: Option<&str>,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        domain: audiokit::ClockDomain,
+    ) -> Result<audiokit_platform::host::CaptureHandle, audiokit_engine::AudioHostError> {
+        if !self
+            .mic_available
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(audiokit_engine::AudioHostError::Unavailable(
+                "microphone unplugged".into(),
+            ));
+        }
+        self.inner
+            .open_microphone(device_id, preferred, queue_ms, domain)
+    }
+    fn open_playback(
+        &self,
+        device_id: Option<&str>,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        prebuffer_ms: u16,
+    ) -> Result<audiokit_platform::host::PlaybackHandle, audiokit_engine::AudioHostError> {
+        self.inner
+            .open_playback(device_id, preferred, queue_ms, prebuffer_ms)
+    }
+    fn open_desktop_capture(
+        &self,
+        target: audiokit_engine::DesktopCaptureTarget,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        domain: audiokit::ClockDomain,
+    ) -> Result<audiokit_platform::host::CaptureHandle, audiokit_engine::AudioHostError> {
+        self.inner
+            .open_desktop_capture(target, preferred, queue_ms, domain)
+    }
+}
+
+#[test]
+fn reopen_device_command_recovers_listen_only_and_standby_cue_recovers_failed_playback() {
+    use audiokit_engine::{EngineDeviceDirection, EngineLifecycleState};
+
+    let host = Arc::new(ToggleableMicHost {
+        inner: VirtualAudioHost::new(),
+        mic_available: std::sync::atomic::AtomicBool::new(false),
+    });
+    let sink = RecordingSink::new();
+    let mut engine = AudioEngine::start_standby_with_host(
+        Arc::clone(&host) as _,
+        EngineAudioSettings::default(),
+        Some(sink.clone()),
+    )
+    .unwrap();
+
+    // 1. Standby cue opens playback -> playback fails -> next cue reopens playback cleanly.
+    let cue = cue_from_vec(48_000, 2, sine(48_000, 2, 1_440, 520.0, 0.3));
+    assert!(engine.send_command(EngineCommand::PlayCue {
+        cue: Arc::clone(&cue),
+        gain: 1.0,
+    }));
+    let open_deadline = Instant::now() + Duration::from_secs(2);
+    let mut spk_1 = None;
+    while Instant::now() < open_deadline {
+        if let Some(p) = host.inner.take_playback_egress() {
+            spk_1 = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let spk_1 = spk_1.expect("standby cue should lazily open playback");
+    spk_1.telemetry().fail(4);
+    std::thread::sleep(Duration::from_millis(30));
+
+    assert!(engine.send_command(EngineCommand::PlayCue { cue, gain: 1.0 }));
+    let reopen_deadline = Instant::now() + Duration::from_secs(2);
+    let mut spk_2 = None;
+    while Instant::now() < reopen_deadline {
+        if let Some(p) = host.inner.take_playback_egress() {
+            spk_2 = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        spk_2.is_some(),
+        "Standby PlayCue should reopen a fresh playback port after prior playback failure"
+    );
+
+    // 2. AttachSession degrades to listen-only when mic is unplugged; ReopenDevice(Input) recovers.
+    assert!(engine.send_command(EngineCommand::AttachSession));
+    let listen_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < listen_deadline
+        && engine.telemetry().lifecycle != (EngineLifecycleState::Active { listen_only: true })
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        engine.telemetry().lifecycle,
+        EngineLifecycleState::Active { listen_only: true }
+    );
+
+    host.mic_available
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(engine.send_command(EngineCommand::ReopenDevice(EngineDeviceDirection::Input)));
+    let recover_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < recover_deadline
+        && engine.telemetry().lifecycle != (EngineLifecycleState::Active { listen_only: false })
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        engine.telemetry().lifecycle,
+        EngineLifecycleState::Active { listen_only: false }
+    );
+    assert!(host.inner.take_mic_ingress().is_some());
+    engine.stop();
+}
