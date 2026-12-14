@@ -22,11 +22,14 @@ use audiokit::{
     StreamId, StreamKind,
 };
 use audiokit_codec_opus::{OpusDecoder, OpusEncoder, OpusProfile};
-use audiokit_processing_sonora::SonoraProcessor;
+use audiokit_processing_sonora::{SonoraProcessor, SonoraSpeechVad};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 const CODEC_SAMPLE_RATE_HZ: u32 = 48_000;
+const SPEECH_QUANTUM_SAMPLES: usize = (CODEC_SAMPLE_RATE_HZ / 100) as usize;
+const SPEECH_ONSET_FRAMES: u8 = 3;
+const SPEECH_EXIT_PROB_RATIO: f32 = 0.50;
 const GATE_FADE_MS: u16 = 8;
 const GAIN_FADE_MS: u16 = 20;
 
@@ -67,6 +70,90 @@ impl Default for RemoteGainState {
     }
 }
 
+/// Zero-allocation 10 ms hybrid speech gate combining `ActivityDetector` energy gating with
+/// WebRTC RNN-VAD (`SonoraSpeechVad`) onset confirmation and hangover.
+struct HybridSpeechGate {
+    vad: SonoraSpeechVad,
+    fifo: VecDeque<f32>,
+    quantum: [f32; SPEECH_QUANTUM_SAMPLES],
+    last_probability: Option<f32>,
+    consecutive_speech_frames: u8,
+    gate_open: bool,
+    below_ms: f64,
+}
+
+impl HybridSpeechGate {
+    fn new() -> AudioResult<Self> {
+        Ok(Self {
+            vad: SonoraSpeechVad::new(CODEC_SAMPLE_RATE_HZ)?,
+            fifo: VecDeque::with_capacity(SPEECH_QUANTUM_SAMPLES * 4),
+            quantum: [0.0; SPEECH_QUANTUM_SAMPLES],
+            last_probability: None,
+            consecutive_speech_frames: 0,
+            gate_open: false,
+            below_ms: 0.0,
+        })
+    }
+
+    fn observe(
+        &mut self,
+        pcm_48k_mono: &[f32],
+        energy_active: bool,
+        enter_prob: f32,
+        hangover_ms: f32,
+    ) -> AudioResult<bool> {
+        self.fifo.extend(pcm_48k_mono.iter().copied());
+        let exit_prob = enter_prob * SPEECH_EXIT_PROB_RATIO;
+        let hold_ms = f64::from(hangover_ms);
+        while self.fifo.len() >= SPEECH_QUANTUM_SAMPLES {
+            for slot in &mut self.quantum {
+                *slot = self.fifo.pop_front().expect("complete 10 ms quantum");
+            }
+            let prob = self.vad.analyze_10ms(&self.quantum)?;
+            self.last_probability = Some(prob);
+            if !self.gate_open {
+                if energy_active && prob >= enter_prob {
+                    self.consecutive_speech_frames =
+                        self.consecutive_speech_frames.saturating_add(1);
+                    if self.consecutive_speech_frames >= SPEECH_ONSET_FRAMES {
+                        self.gate_open = true;
+                        self.below_ms = 0.0;
+                    }
+                } else {
+                    self.consecutive_speech_frames = 0;
+                }
+            } else if energy_active && prob >= exit_prob {
+                self.below_ms = 0.0;
+            } else {
+                self.below_ms += 10.0;
+                if self.below_ms >= hold_ms {
+                    self.gate_open = false;
+                    self.consecutive_speech_frames = 0;
+                    self.below_ms = 0.0;
+                }
+            }
+        }
+        Ok(self.gate_open)
+    }
+
+    fn reset_gate(&mut self) {
+        self.fifo.clear();
+        self.last_probability = None;
+        self.consecutive_speech_frames = 0;
+        self.gate_open = false;
+        self.below_ms = 0.0;
+    }
+
+    fn reset_full(&mut self) {
+        self.reset_gate();
+        self.vad.reset();
+    }
+
+    const fn last_probability(&self) -> Option<f32> {
+        self.last_probability
+    }
+}
+
 /// Deterministic, single-worker duplex audio DSP owner.
 ///
 /// Owns microphone capture + Sonora APM + Opus encoding, optional desktop loopback capture +
@@ -93,6 +180,7 @@ pub struct VoiceSessionCore {
     mic_gate_gain: SourceGainSmoother,
     mic_vad: ActivityDetector,
     mic_vad_dbfs: Option<f32>,
+    mic_speech_gate: HybridSpeechGate,
     local_speaking: bool,
     server_voice_muted: bool,
     server_desktop_muted: bool,
@@ -150,6 +238,7 @@ impl VoiceSessionCore {
         )?;
         let ref_quantum_samples = (CODEC_SAMPLE_RATE_HZ as usize / 100) * 2;
         let mic_vad = build_vad_detector(settings.input_mode)?;
+        let mic_speech_gate = HybridSpeechGate::new()?;
 
         Ok(Self {
             settings,
@@ -171,6 +260,7 @@ impl VoiceSessionCore {
             mic_gate_gain: SourceGainSmoother::default(),
             mic_vad,
             mic_vad_dbfs: None,
+            mic_speech_gate,
             local_speaking: false,
             server_voice_muted: false,
             server_desktop_muted: false,
@@ -233,6 +323,7 @@ impl VoiceSessionCore {
         self.mic_frontend = frontend;
         self.mic_input_format = format;
         self.mic_input_gain = SourceGainSmoother::default();
+        self.clear_capture_activity();
         Ok(())
     }
 
@@ -431,6 +522,8 @@ impl VoiceSessionCore {
         // 4. Commit all validated state transitions atomically.
         let gains_changed =
             prev.output_gain != next.output_gain || prev.speaker_deafened != next.speaker_deafened;
+        let mode_variant_changed =
+            std::mem::discriminant(&prev.input_mode) != std::mem::discriminant(&next.input_mode);
 
         if let Some(vad) = new_mic_vad {
             self.mic_vad = vad;
@@ -452,6 +545,11 @@ impl VoiceSessionCore {
             outcome.rebuilt_desktop_capture = true;
         }
         self.settings = next;
+        if mode_variant_changed {
+            self.local_speaking = false;
+            self.mic_speech_gate.reset_gate();
+        }
+        self.reconcile_local_speaking();
 
         if gains_changed {
             self.sync_all_remote_gains();
@@ -463,6 +561,9 @@ impl VoiceSessionCore {
     pub fn set_ptt_active(&mut self, active: bool) {
         if let InputMode::PushToTalk { active: slot } = &mut self.settings.input_mode {
             *slot = active;
+            if !active {
+                self.local_speaking = false;
+            }
         }
     }
 
@@ -472,7 +573,18 @@ impl VoiceSessionCore {
         self.server_desktop_muted = desktop_muted;
         if voice_muted {
             self.local_speaking = false;
+            self.mic_speech_gate.reset_gate();
         }
+    }
+
+    /// Clears local microphone speaking, speech-VAD, and capture framing state immediately (used
+    /// when capture hardware is lost, capture processing errors, or a voice session detaches).
+    pub fn clear_capture_activity(&mut self) {
+        self.local_speaking = false;
+        self.mic_vad_dbfs = None;
+        self.mic_speech_gate.reset_full();
+        self.mic_packet_fifo.clear();
+        self.mic_tx_active = false;
     }
 
     /// Retires all active remote sources (for example when detaching from a voice channel) while
@@ -487,11 +599,21 @@ impl VoiceSessionCore {
         self.active_remote_sources.clear();
         self.active_voice_sources.clear();
         self.active_desktop_sources.clear();
-        self.local_speaking = false;
-        self.mic_vad_dbfs = None;
-        self.mic_packet_fifo.clear();
-        self.mic_tx_active = false;
+        self.clear_capture_activity();
         self.ref_fifo.clear();
+    }
+
+    fn reconcile_local_speaking(&mut self) {
+        let blocked = self.settings.mic_muted
+            || self.server_voice_muted
+            || matches!(
+                self.settings.input_mode,
+                InputMode::PushToTalk { active: false }
+            );
+        if blocked {
+            self.local_speaking = false;
+            self.mic_speech_gate.reset_gate();
+        }
     }
 
     /// Dynamically updates outbound Opus voice bitrate in bits/second without resetting codec state.
@@ -587,11 +709,35 @@ impl VoiceSessionCore {
             .push_native_into(&self.mic_scratch, &mut self.mic_post_scratch)?;
 
         if !self.mic_post_scratch.is_empty() {
-            let vad_active =
+            let energy_active =
                 self.mic_vad
                     .observe(&self.mic_post_scratch, 1, CODEC_SAMPLE_RATE_HZ)?;
             let env_db = self.mic_vad.envelope_dbfs();
             self.mic_vad_dbfs = env_db.is_finite().then_some(env_db as f32);
+
+            let vad_active = match self.settings.input_mode {
+                InputMode::VoiceActivity {
+                    hangover_ms,
+                    speech_probability_threshold,
+                    ..
+                } => {
+                    if speech_probability_threshold > 0.0 {
+                        self.mic_speech_gate.observe(
+                            &self.mic_post_scratch,
+                            energy_active,
+                            speech_probability_threshold,
+                            hangover_ms,
+                        )?
+                    } else {
+                        self.mic_speech_gate.reset_gate();
+                        energy_active
+                    }
+                }
+                InputMode::PushToTalk { .. } | InputMode::AlwaysOn => {
+                    self.mic_speech_gate.reset_gate();
+                    false
+                }
+            };
 
             let gate_open = !self.settings.mic_muted
                 && !self.server_voice_muted
@@ -901,6 +1047,7 @@ impl VoiceSessionCore {
             lifecycle: EngineLifecycleState::default(),
             local_speaking: self.local_speaking,
             local_input_dbfs: self.mic_vad_dbfs,
+            local_speech_probability: self.mic_speech_gate.last_probability(),
             server_voice_muted: self.server_voice_muted,
             server_desktop_muted: self.server_desktop_muted,
             active_remote_sources: self.active_remote_sources.clone(),
@@ -945,6 +1092,7 @@ fn build_vad_detector(mode: InputMode) -> Result<ActivityDetector, EngineError> 
             enter_dbfs,
             exit_dbfs,
             hangover_ms,
+            ..
         } => ActivityConfig {
             enter_dbfs,
             exit_dbfs,
@@ -963,11 +1111,13 @@ fn vad_params_changed(prev: InputMode, next: InputMode) -> bool {
                 enter_dbfs: a_in,
                 exit_dbfs: a_out,
                 hangover_ms: a_hang,
+                ..
             },
             InputMode::VoiceActivity {
                 enter_dbfs: b_in,
                 exit_dbfs: b_out,
                 hangover_ms: b_hang,
+                ..
             },
         ) => a_in != b_in || a_out != b_out || a_hang != b_hang,
         (_, InputMode::VoiceActivity { .. }) => true,

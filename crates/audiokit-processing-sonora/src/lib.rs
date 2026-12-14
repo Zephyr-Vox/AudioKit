@@ -6,7 +6,9 @@
 //! from device callbacks.
 
 mod options;
+mod vad;
 pub use options::{AudioProcessingOptions, NoiseSuppressionMode};
+pub use vad::SonoraSpeechVad;
 
 use audiokit::backend::{VoiceProcessingStats, VoiceProcessor};
 use audiokit::{AudioError, AudioFormat, AudioResult, SampleFrames};

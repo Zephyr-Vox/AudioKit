@@ -110,6 +110,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sonora",
+ "sonora-agc2",
+ "sonora-simd",
 ]
 
 [[package]]

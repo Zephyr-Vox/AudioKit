@@ -10,6 +10,8 @@ description = "SDK-independent Sonora voice processing backend for AudioKit"
 audiokit = { path = "../audiokit", default-features = false }
 serde.workspace = true
 sonora.workspace = true
+sonora-agc2.workspace = true
+sonora-simd.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

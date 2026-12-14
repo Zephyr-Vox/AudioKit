@@ -560,14 +560,19 @@ fn run_worker(mut ctx: WorkerContext) {
                             emit_event(&ctx.sink, EngineEvent::Error(err.clone()));
                         }
                         last_error = cmd_err;
+                        force_telemetry = true;
                     }
                     Err(err) => {
                         let msg = err.to_string();
                         last_error = Some(msg.clone());
                         emit_event(&ctx.sink, EngineEvent::Error(msg));
+                        force_telemetry = true;
                     }
                 },
-                EngineCommand::SetPttActive(active) => ctx.session.set_ptt_active(active),
+                EngineCommand::SetPttActive(active) => {
+                    ctx.session.set_ptt_active(active);
+                    force_telemetry = true;
+                }
                 EngineCommand::SetServerMute {
                     voice_muted,
                     desktop_muted,
@@ -742,12 +747,19 @@ fn run_worker(mut ctx: WorkerContext) {
                                 emit_outbound(pkt, &ctx.sink, &ctx.outbound_tx);
                             })
                     {
-                        last_error = Some(err.to_string());
+                        ctx.session.clear_capture_activity();
+                        let msg = err.to_string();
+                        if last_error.as_deref() != Some(msg.as_str()) {
+                            emit_event(&ctx.sink, EngineEvent::Error(msg.clone()));
+                        }
+                        last_error = Some(msg);
+                        force_telemetry = true;
                     }
                 }
                 Ok(None) => {}
                 Err(err) => {
                     mic_healthy = false;
+                    ctx.session.clear_capture_activity();
                     let reason = err.to_string();
                     last_error = Some(reason.clone());
                     emit_event(

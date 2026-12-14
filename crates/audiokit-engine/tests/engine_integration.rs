@@ -417,6 +417,7 @@ fn mic_vad_runs_after_sonora_hpf_and_mute_skips_opus_encoding() {
             enter_dbfs: -35.0,
             exit_dbfs: -40.0,
             hangover_ms: 100.0,
+            speech_probability_threshold: 0.0,
         },
         dsp: VoiceDspSettings {
             aec_enabled: false,
@@ -618,6 +619,7 @@ fn update_settings_is_atomic_applies_receive_policy_and_output_switch_preserves_
             enter_dbfs: -45.0,
             exit_dbfs: -50.0,
             hangover_ms: 200.0,
+            speech_probability_threshold: 0.55,
         },
         jitter_target_ms: 40,
         max_payload_bytes: 1200,
@@ -1199,4 +1201,232 @@ fn start_desktop_capture_failure_emits_desktop_capture_ended_with_reason() {
     );
     assert!(!engine.telemetry().desktop_capture_active);
     engine.stop();
+}
+
+#[test]
+fn update_settings_and_ptt_release_immediately_clear_local_speaking_without_capture_frames() {
+    let settings = EngineAudioSettings {
+        input_mode: InputMode::AlwaysOn,
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut session = VoiceSessionCore::new(mono_48k(), stereo_48k(), settings.clone()).unwrap();
+    let tone = sine(48_000, 1, 480, 440.0, 0.25);
+    session.process_mic_capture(&tone, |_| {}).unwrap();
+    assert!(session.telemetry().local_speaking);
+
+    // 1. Switching from AlwaysOn to inactive PushToTalk must clear `local_speaking` immediately
+    //    even if no further microphone blocks arrive.
+    let mut ptt_idle = settings.clone();
+    ptt_idle.input_mode = InputMode::PushToTalk { active: false };
+    session.update_settings(ptt_idle.clone()).unwrap();
+    assert!(
+        !session.telemetry().local_speaking,
+        "switching to inactive PushToTalk left local_speaking stuck true"
+    );
+
+    // 2. Activating PTT -> speaking -> releasing PTT must clear `local_speaking` immediately.
+    session.set_ptt_active(true);
+    session.process_mic_capture(&tone, |_| {}).unwrap();
+    assert!(session.telemetry().local_speaking);
+    session.set_ptt_active(false);
+    assert!(
+        !session.telemetry().local_speaking,
+        "releasing PushToTalk left local_speaking stuck true"
+    );
+
+    // 3. Muting via update_settings while speaking must also clear `local_speaking` immediately.
+    session.set_ptt_active(true);
+    session.process_mic_capture(&tone, |_| {}).unwrap();
+    assert!(session.telemetry().local_speaking);
+    let mut muted = ptt_idle;
+    muted.input_mode = InputMode::PushToTalk { active: true };
+    muted.mic_muted = true;
+    session.update_settings(muted).unwrap();
+    assert!(
+        !session.telemetry().local_speaking,
+        "muting mic via update_settings left local_speaking stuck true"
+    );
+}
+
+#[test]
+fn mic_device_lost_immediately_clears_local_speaking_and_emits_telemetry() {
+    use audiokit_engine::{EngineDeviceDirection, EngineEvent, EngineLifecycleState};
+    use audiokit_platform::ports::CaptureFlags;
+
+    let host = Arc::new(VirtualAudioHost::new());
+    let sink = RecordingSink::new();
+    let settings = EngineAudioSettings {
+        input_mode: InputMode::AlwaysOn,
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut engine =
+        AudioEngine::start_standby_with_host(Arc::clone(&host) as _, settings, Some(sink.clone()))
+            .unwrap();
+    assert!(engine.send_command(EngineCommand::AttachSession));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && engine.telemetry().lifecycle != (EngineLifecycleState::Active { listen_only: false })
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut mic_in = host.take_mic_ingress().expect("virtual mic opened");
+    let tone = sine(48_000, 1, 480, 440.0, 0.25);
+    let speak_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < speak_deadline && !engine.telemetry().local_speaking {
+        mic_in.begin_callback();
+        for &s in &tone {
+            mic_in.push(&[s], None, CaptureFlags::default());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        engine.telemetry().local_speaking,
+        "expected local_speaking true before simulated device loss"
+    );
+
+    // Simulate terminal microphone callback failure (DeviceLost).
+    mic_in.telemetry().fail(2);
+    let clear_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < clear_deadline
+        && (engine.telemetry().local_speaking
+            || !sink.events.lock().unwrap().iter().any(|e| {
+                matches!(
+                    e,
+                    EngineEvent::DeviceLost {
+                        direction: EngineDeviceDirection::Input,
+                        ..
+                    }
+                )
+            }))
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !engine.telemetry().local_speaking,
+        "DeviceLost left local_speaking stuck true"
+    );
+    assert!(
+        engine.telemetry().local_input_dbfs.is_none(),
+        "DeviceLost left stale local_input_dbfs"
+    );
+    engine.stop();
+}
+
+#[test]
+fn hybrid_rnn_vad_rejects_stationary_room_noise_and_detects_voiced_speech() {
+    use std::f32::consts::TAU;
+
+    let settings = EngineAudioSettings {
+        input_mode: InputMode::VoiceActivity {
+            enter_dbfs: -45.0,
+            exit_dbfs: -50.0,
+            hangover_ms: 120.0,
+            speech_probability_threshold:
+                audiokit_engine::config::DEFAULT_SPEECH_PROBABILITY_THRESHOLD,
+        },
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Moderate,
+            high_pass_filter: true,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut session = VoiceSessionCore::new(mono_48k(), stereo_48k(), settings).unwrap();
+
+    // 1. Stationary ambient room/fan noise at ~-35 dBFS (well above the -45 dBFS energy floor)
+    //    must NOT open the hybrid RNN-VAD gate or emit voice packets once NS settles.
+    let mut lcg: u64 = 0x5EED_CAFE_BABE_1234;
+    let mut lp_state = 0.0_f32;
+    let noise: Vec<f32> = (0..480 * 60)
+        .map(|_| {
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let white = ((lcg >> 32) as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            // 1-pole low-pass (~1.5 kHz) modeling real PC fan / HVAC / room floor noise.
+            lp_state += 0.18 * (white - lp_state);
+            lp_state * 0.07
+        })
+        .collect();
+    let mut steady_noise_packets = 0_usize;
+    for (idx, block) in noise.as_chunks::<480>().0.iter().enumerate() {
+        session
+            .process_mic_capture(block, |_| {
+                if idx >= 15 {
+                    steady_noise_packets += 1;
+                }
+            })
+            .unwrap();
+    }
+    assert!(
+        !session.telemetry().local_speaking && steady_noise_packets == 0,
+        "hybrid RNN-VAD opened on stationary room/fan noise: speaking={}, pkts={}, prob={:?}, dbfs={:?}",
+        session.telemetry().local_speaking,
+        steady_noise_packets,
+        session.telemetry().local_speech_probability,
+        session.telemetry().local_input_dbfs
+    );
+    assert!(
+        session.telemetry().local_input_dbfs.is_some(),
+        "local_input_dbfs meter should still report ambient floor while gate stays closed"
+    );
+
+    // 2. Voiced harmonic formant signal above energy floor MUST open gate and emit packets,
+    //    then cleanly close back to false after trailing silence exceeds hangover_ms.
+    let sr = 48_000.0_f32;
+    let f0 = 155.0_f32;
+    let speech: Vec<f32> = (0..480 * 35)
+        .map(|n| {
+            let t = n as f32 / sr;
+            let env = 0.55 + 0.45 * (TAU * 3.5 * t).sin().max(0.0);
+            let mut sum = 0.0_f32;
+            for h in 1..=14 {
+                let freq = f0 * h as f32;
+                let f1 = (-((freq - 700.0) / 140.0).powi(2)).exp();
+                let f2 = 0.7 * (-((freq - 1250.0) / 220.0).powi(2)).exp();
+                let w = (0.15 + f1 + f2) / (h as f32).sqrt();
+                sum += w * (TAU * freq * t).sin();
+            }
+            (sum * 0.14 * env).clamp(-0.9, 0.9)
+        })
+        .collect();
+    let mut speech_packets = 0_usize;
+    let mut saw_speaking = false;
+    for block in speech.as_chunks::<480>().0 {
+        session
+            .process_mic_capture(block, |_| speech_packets += 1)
+            .unwrap();
+        if session.telemetry().local_speaking {
+            saw_speaking = true;
+        }
+    }
+    assert!(
+        saw_speaking && speech_packets >= 5,
+        "hybrid RNN-VAD failed to trigger on voiced speech: speaking={saw_speaking}, pkts={speech_packets}"
+    );
+
+    // Feed 250 ms of silence (> 120 ms hangover) and confirm speaking closes cleanly.
+    let silence = vec![0.0_f32; 480];
+    for _ in 0..25 {
+        session.process_mic_capture(&silence, |_| {}).unwrap();
+    }
+    assert!(
+        !session.telemetry().local_speaking,
+        "hybrid RNN-VAD failed to close after speech ended"
+    );
 }

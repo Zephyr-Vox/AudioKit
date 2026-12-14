@@ -15,18 +15,30 @@ use thiserror::Error;
 /// Maximum linear gain accepted for local input, master output, and desktop capture controls.
 pub const MAX_LOCAL_GAIN: f32 = 2.0;
 
+/// Default WebRTC RNN-VAD speech probability threshold (`0.0..=1.0`) for [`InputMode::VoiceActivity`].
+pub const DEFAULT_SPEECH_PROBABILITY_THRESHOLD: f32 = 0.80;
+
+const fn default_speech_probability_threshold() -> f32 {
+    DEFAULT_SPEECH_PROBABILITY_THRESHOLD
+}
+
 /// Microphone transmission gating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum InputMode {
-    /// Automatic voice activity gate with hysteresis and hangover.
+    /// Automatic voice activity gate combining RMS energy hysteresis with optional WebRTC RNN-VAD
+    /// speech classification.
     VoiceActivity {
-        /// RMS activation threshold in dBFS (for example `-45.0`).
+        /// RMS activation threshold in dBFS (for example `-38.0`).
         enter_dbfs: f32,
-        /// RMS deactivation threshold in dBFS (`<= enter_dbfs`, for example `-50.0`).
+        /// RMS deactivation threshold in dBFS (`<= enter_dbfs`, for example `-43.0`).
         exit_dbfs: f32,
-        /// Hold time below `exit_dbfs` before closing the gate, in milliseconds.
+        /// Hold time below deactivation criteria before closing the gate, in milliseconds.
         hangover_ms: f32,
+        /// Minimum speech probability in `0.0..=1.0` required by the RNN speech classifier
+        /// (defaults to `0.55`; set to `0.0` for pure RMS energy gating).
+        #[serde(default = "default_speech_probability_threshold")]
+        speech_probability_threshold: f32,
     },
     /// Manual push-to-talk gate controlled by UI/OS hotkey state.
     PushToTalk {
@@ -40,9 +52,10 @@ pub enum InputMode {
 impl Default for InputMode {
     fn default() -> Self {
         Self::VoiceActivity {
-            enter_dbfs: -45.0,
-            exit_dbfs: -50.0,
-            hangover_ms: 200.0,
+            enter_dbfs: -38.0,
+            exit_dbfs: -43.0,
+            hangover_ms: 240.0,
+            speech_probability_threshold: DEFAULT_SPEECH_PROBABILITY_THRESHOLD,
         }
     }
 }
@@ -168,16 +181,19 @@ impl EngineAudioSettings {
             enter_dbfs,
             exit_dbfs,
             hangover_ms,
+            speech_probability_threshold,
         } = self.input_mode
             && (!enter_dbfs.is_finite()
                 || !exit_dbfs.is_finite()
                 || !hangover_ms.is_finite()
+                || !speech_probability_threshold.is_finite()
                 || !(-100.0..=0.0).contains(&enter_dbfs)
                 || !(-100.0..=enter_dbfs).contains(&exit_dbfs)
-                || !(0.0..=2000.0).contains(&hangover_ms))
+                || !(0.0..=2000.0).contains(&hangover_ms)
+                || !(0.0..=1.0).contains(&speech_probability_threshold))
         {
             return Err(EngineError::InvalidConfig(
-                "invalid VAD enter/exit/hangover range".into(),
+                "invalid VAD enter/exit/hangover/speech_probability range".into(),
             ));
         }
         self.opus
@@ -374,6 +390,8 @@ pub struct EngineTelemetry {
     pub local_speaking: bool,
     /// Filtered local microphone RMS level in dBFS (`None` on exact silence).
     pub local_input_dbfs: Option<f32>,
+    /// Latest local RNN-VAD speech probability in `0.0..=1.0` (`None` outside hybrid VAD mode).
+    pub local_speech_probability: Option<f32>,
     /// Whether server moderation is currently suppressing outbound voice transmission.
     pub server_voice_muted: bool,
     /// Whether server moderation is currently suppressing outbound desktop audio transmission.
