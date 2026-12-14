@@ -121,10 +121,6 @@ impl SampleFrames {
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| AudioError::ResourceExhausted("PCM sample count overflow".into()))
     }
-    /// Expresses this count as milliseconds in the specified format's clock.
-    pub fn milliseconds(self, format: AudioFormat) -> f64 {
-        self.0 as f64 * 1_000.0 / f64::from(format.sample_rate_hz())
-    }
 }
 
 /// A session's fixed encoded-packet duration, independent of device callback size.
@@ -161,13 +157,6 @@ impl PacketDuration {
             ));
         }
         Ok(SampleFrames::new(numerator / 1_000))
-    }
-    /// Chooses an advertised duration in the client's fixed 20/10/40/60 preference order.
-    /// The host still owns protocol negotiation and passes the final duration to its graphs.
-    pub fn select(advertised_ms: &[u16]) -> Option<Self> {
-        [Self::Ms20, Self::Ms10, Self::Ms40, Self::Ms60]
-            .into_iter()
-            .find(|duration| advertised_ms.contains(&duration.milliseconds()))
     }
 }
 impl TryFrom<u16> for PacketDuration {
@@ -214,11 +203,6 @@ mod tests {
                 .interleaved_samples(stereo)
                 .is_err()
         );
-        assert_eq!(
-            PacketDuration::select(&[60, 10, 20]),
-            Some(PacketDuration::Ms20)
-        );
-        assert_eq!(PacketDuration::select(&[10]), Some(PacketDuration::Ms10));
         assert!(serde_json::from_str::<PacketDuration>("15").is_err());
     }
 }

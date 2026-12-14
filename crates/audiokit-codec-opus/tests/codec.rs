@@ -18,7 +18,7 @@ fn budgets_apply_only_to_enabled_streams() {
 }
 
 #[test]
-fn i16_backend_is_bit_exact_with_prior_encoder() {
+fn f32_backend_is_bit_exact_with_raw_libopus() {
     let mut old =
         opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
     old.set_bitrate(opus::Bitrate::Bits(96_000)).unwrap();
@@ -34,24 +34,29 @@ fn i16_backend_is_bit_exact_with_prior_encoder() {
     .unwrap();
     let mut old_decoder = opus::Decoder::new(48_000, opus::Channels::Mono).unwrap();
     let mut new_decoder = OpusDecoder::new(mono(), PacketDuration::Ms20).unwrap();
+    let mut actual_pkt = [0_u8; MAX_OPUS_PACKET];
+    let mut actual_pcm = [0.0_f32; 960];
+    let mut ref_pcm = [0.0_f32; 960];
     for packet in 0..100 {
         let pcm = (0..960)
             .map(|i| {
-                ((std::f64::consts::TAU * 997.0 * (packet * 960 + i) as f64 / 48_000.0).sin()
-                    * 12_000.0) as i16
+                (std::f64::consts::TAU * 997.0 * (packet * 960 + i) as f64 / 48_000.0).sin() as f32
+                    * 0.35
             })
             .collect::<Vec<_>>();
-        let reference = old.encode_vec(&pcm, MAX_OPUS_PACKET).unwrap();
-        let actual = new.encode_i16(&pcm).unwrap();
-        assert_eq!(actual, reference);
-        let mut decoded = [0; 960];
-        old_decoder.decode(&reference, &mut decoded, false).unwrap();
-        assert_eq!(
-            new_decoder
-                .decode_i16(DecodeRequest::Packet(&actual))
-                .unwrap(),
-            decoded
-        );
+        let reference = old.encode_vec_float(&pcm, MAX_OPUS_PACKET).unwrap();
+        let actual_len = new.encode_into(&pcm, &mut actual_pkt).unwrap();
+        assert_eq!(&actual_pkt[..actual_len], reference.as_slice());
+        old_decoder
+            .decode_float(&reference, &mut ref_pcm, false)
+            .unwrap();
+        new_decoder
+            .decode_into(
+                DecodeRequest::Packet(&actual_pkt[..actual_len]),
+                &mut actual_pcm,
+            )
+            .unwrap();
+        assert_eq!(actual_pcm, ref_pcm);
     }
 }
 
@@ -85,11 +90,14 @@ fn invalid_duration_and_buffers_do_not_advance_decoder_history() {
         4000,
     )
     .unwrap();
-    let wrong = wrong_encoder.encode_i16(&vec![0; 1920]).unwrap();
+    let mut wrong = [0_u8; 4000];
+    let wrong_len = wrong_encoder
+        .encode_into(&vec![0.0_f32; 1920], &mut wrong)
+        .unwrap();
     let mut output = [0.0; 960];
     assert!(
         tested
-            .decode_into(DecodeRequest::Packet(&wrong), &mut output)
+            .decode_into(DecodeRequest::Packet(&wrong[..wrong_len]), &mut output)
             .is_err()
     );
     tested

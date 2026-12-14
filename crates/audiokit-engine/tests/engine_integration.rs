@@ -340,45 +340,35 @@ fn native_audio_host_reports_platform_desktop_capabilities_cleanly() {
 }
 
 #[test]
-fn desktop_capture_smoothly_fades_in_after_initial_virtual_loopback_silence() {
+fn desktop_capture_preserves_quiet_audio_without_amplitude_gating() {
     let mut session =
         VoiceSessionCore::new(mono_48k(), stereo_48k(), EngineAudioSettings::default()).unwrap();
     session.start_desktop_capture(stereo_48k()).unwrap();
 
-    // Simulate 40 ms of Windows 11 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK ±1 LSB startup silence,
-    // followed by an abrupt mid-waveform step to +0.5 amplitude.
-    let quiet = vec![1.0_f32 / 32_768.0; 480 * 2];
-    for _ in 0..4 {
-        session.process_desktop_capture(&quiet, |_| {}).unwrap();
-    }
-    let step_block = vec![0.5_f32; 480 * 2];
+    // Feed continuous quiet desktop audio (~ -65 dBFS, 5.6e-4 amplitude); the platform-neutral
+    // engine must encode it cleanly rather than muting it behind a platform-specific noise gate.
+    let quiet_tone = sine(48_000, 2, 480, 440.0, 5.6e-4);
     let mut packets = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..12 {
         session
-            .process_desktop_capture(&step_block, |p| packets.push(p))
+            .process_desktop_capture(&quiet_tone, |p| packets.push(p))
             .unwrap();
     }
-    assert!(packets.len() >= 2);
-    // Decode the first packet containing the onset and verify the step was ramped smoothly
-    // rather than jumping straight from 0.0 to 0.5 in one sample.
+    assert!(packets.len() >= 5);
     let mut decoder =
         audiokit_codec_opus::OpusDecoder::new(stereo_48k(), PacketDuration::Ms20).unwrap();
     let mut decoded = vec![0.0_f32; 960 * 2];
-    let mut pcm = Vec::new();
-    for pkt in &packets {
+    let mut max_amp = 0.0_f32;
+    for pkt in &packets[2..] {
         use audiokit::backend::{AudioDecoder, DecodeRequest};
         decoder
             .decode_into(DecodeRequest::Packet(&pkt.payload), &mut decoded)
             .unwrap();
-        pcm.extend_from_slice(&decoded);
-    }
-    let mut max_step = 0.0_f32;
-    for pair in pcm.as_chunks::<2>().0.windows(2) {
-        max_step = max_step.max((pair[1][0] - pair[0][0]).abs());
+        max_amp = decoded.iter().fold(max_amp, |acc, &s| acc.max(s.abs()));
     }
     assert!(
-        max_step < 0.08,
-        "desktop loopback attach step was not faded in smoothly: max_step={max_step}"
+        max_amp > 2.0e-4,
+        "quiet -65 dBFS desktop audio was muted by desktop capture: max_amp={max_amp}"
     );
 }
 

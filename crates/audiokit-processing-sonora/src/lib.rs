@@ -1,13 +1,12 @@
 //! Persistent, synchronous Sonora AEC3/NS/AGC2 backend, without host or SDK state.
 //!
 //! One worker owns each instance and serializes capture, render and delay updates.
-//! Calls accept one 10 ms quantum, independent of Opus ptime. Construction allocates
-//! planar and legacy i16 scratch buffers. Sonora's own internal allocation behavior
-//! is not guaranteed callback-safe; do not call this backend from device callbacks.
+//! Calls accept one 10 ms quantum, independent of Opus ptime. Sonora's own internal
+//! allocation behavior is not guaranteed callback-safe; do not call this backend
+//! from device callbacks.
 
 mod options;
 pub use options::{AudioProcessingOptions, NoiseSuppressionMode};
-pub use sonora::AudioProcessingStats;
 
 use audiokit::backend::{VoiceProcessingStats, VoiceProcessor};
 use audiokit::{AudioError, AudioFormat, AudioResult, SampleFrames};
@@ -25,11 +24,10 @@ pub const MAX_STREAM_DELAY_MS: u32 = 500;
 pub struct SonoraProcessor {
     capture_format: AudioFormat,
     render_format: AudioFormat,
-    apm: AudioProcessing,
+    capture_samples: usize,
+    render_samples: usize,
+    apm: Option<AudioProcessing>,
     echo_cancellation: bool,
-    float_bypass: bool,
-    capture_i16: Vec<i16>,
-    render_i16: Vec<i16>,
     capture_input: Vec<f32>,
     capture_output: Vec<f32>,
     render_input: Vec<f32>,
@@ -49,6 +47,25 @@ impl SonoraProcessor {
     ) -> AudioResult<Self> {
         let capture_samples = quantum_samples(capture_format)?;
         let render_samples = quantum_samples(render_format)?;
+        let float_bypass = !enable_echo_cancellation
+            && !options.high_pass_filter
+            && options.noise_suppression == NoiseSuppressionMode::Off
+            && !options.gain_controller2;
+        if float_bypass {
+            return Ok(Self {
+                capture_format,
+                render_format,
+                capture_samples,
+                render_samples,
+                apm: None,
+                echo_cancellation: false,
+                capture_input: Vec::new(),
+                capture_output: Vec::new(),
+                render_input: Vec::new(),
+                render_output: Vec::new(),
+            });
+        }
+
         let config = Config {
             pipeline: Pipeline {
                 maximum_internal_processing_rate: if capture_format.sample_rate_hz() > 32_000 {
@@ -85,53 +102,33 @@ impl SonoraProcessor {
             .render_config(stream_config(render_format))
             .echo_detector(enable_echo_cancellation)
             .build();
+        let capture_input = if capture_format.channels() > 1 {
+            vec![0.0; capture_samples]
+        } else {
+            Vec::new()
+        };
+        let render_input = if enable_echo_cancellation && render_format.channels() > 1 {
+            vec![0.0; render_samples]
+        } else {
+            Vec::new()
+        };
+        let render_output = if enable_echo_cancellation {
+            vec![0.0; render_samples]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             capture_format,
             render_format,
-            apm,
+            capture_samples,
+            render_samples,
+            apm: Some(apm),
             echo_cancellation: enable_echo_cancellation,
-            float_bypass: !enable_echo_cancellation
-                && !options.high_pass_filter
-                && options.noise_suppression == NoiseSuppressionMode::Off
-                && !options.gain_controller2,
-            capture_i16: vec![0; capture_samples],
-            render_i16: vec![0; render_samples],
-            capture_input: vec![0.0; capture_samples],
+            capture_input,
             capture_output: vec![0.0; capture_samples],
-            render_input: vec![0.0; render_samples],
-            render_output: vec![0.0; render_samples],
+            render_input,
+            render_output,
         })
-    }
-
-    /// Returns whether this backend expects AEC references.
-    pub const fn echo_cancellation_enabled(&self) -> bool {
-        self.echo_cancellation
-    }
-
-    /// Legacy signed-16 capture entry point, preserving the accepted client's conversion path.
-    /// Accepts exactly 10 ms, and leaves the caller's samples unchanged on validation failure.
-    pub fn process_capture_i16_10ms(&mut self, pcm: &mut [i16]) -> AudioResult<()> {
-        validate_length(pcm.len(), self.capture_i16.len())?;
-        self.capture_i16.copy_from_slice(pcm);
-        self.apm
-            .process_capture_i16(&self.capture_i16, pcm)
-            .map_err(sonora_error)
-    }
-
-    /// Legacy signed-16 reference entry point; analyzes but never modifies playback PCM.
-    pub fn analyze_render_i16_10ms(&mut self, pcm: &[i16]) -> AudioResult<()> {
-        validate_length(pcm.len(), self.render_i16.len())?;
-        if !self.echo_cancellation {
-            return Ok(());
-        }
-        self.apm
-            .process_render_i16(pcm, &mut self.render_i16)
-            .map_err(sonora_error)
-    }
-
-    /// Returns complete native statistics for legacy diagnostic report compatibility.
-    pub fn native_statistics(&self) -> AudioProcessingStats {
-        self.apm.statistics().clone()
     }
 }
 
@@ -143,38 +140,40 @@ impl VoiceProcessor for SonoraProcessor {
         self.render_format
     }
     fn process_capture(&mut self, pcm: &mut [f32]) -> AudioResult<()> {
-        validate_float(pcm, self.capture_input.len())?;
+        validate_float(pcm, self.capture_samples)?;
         // Sonora can internally resample even with every module disabled. A
         // requested raw baseline must not acquire that filter delay or coloration.
-        if self.float_bypass {
+        let Some(apm) = self.apm.as_mut() else {
             return Ok(());
-        }
+        };
         let channels = usize::from(self.capture_format.channels());
-        deinterleave(pcm, &mut self.capture_input, channels);
-        process_planar(
-            &mut self.apm,
-            &self.capture_input,
-            &mut self.capture_output,
-            channels,
-            true,
-        )?;
-        interleave(&self.capture_output, pcm, channels);
+        if channels == 1 {
+            apm.process_capture_f32(&[&*pcm], &mut [&mut self.capture_output])
+                .map_err(sonora_error)?;
+            pcm.copy_from_slice(&self.capture_output);
+        } else {
+            deinterleave_stereo(pcm, &mut self.capture_input);
+            process_planar_stereo(apm, &self.capture_input, &mut self.capture_output, true)?;
+            interleave_stereo(&self.capture_output, pcm);
+        }
         Ok(())
     }
     fn analyze_render(&mut self, pcm: &[f32]) -> AudioResult<()> {
-        validate_float(pcm, self.render_input.len())?;
+        validate_float(pcm, self.render_samples)?;
         if !self.echo_cancellation {
             return Ok(());
         }
+        let Some(apm) = self.apm.as_mut() else {
+            return Ok(());
+        };
         let channels = usize::from(self.render_format.channels());
-        deinterleave(pcm, &mut self.render_input, channels);
-        process_planar(
-            &mut self.apm,
-            &self.render_input,
-            &mut self.render_output,
-            channels,
-            false,
-        )
+        if channels == 1 {
+            apm.process_render_f32(&[pcm], &mut [&mut self.render_output])
+                .map_err(sonora_error)
+        } else {
+            deinterleave_stereo(pcm, &mut self.render_input);
+            process_planar_stereo(apm, &self.render_input, &mut self.render_output, false)
+        }
     }
     fn set_delay_ms(&mut self, delay_ms: u32) -> AudioResult<()> {
         if delay_ms > MAX_STREAM_DELAY_MS {
@@ -182,12 +181,17 @@ impl VoiceProcessor for SonoraProcessor {
                 "Sonora delay must be 0..=500 ms".into(),
             ));
         }
-        self.apm
-            .set_stream_delay_ms(delay_ms as i32)
+        let Some(apm) = self.apm.as_mut() else {
+            return Ok(());
+        };
+        apm.set_stream_delay_ms(delay_ms as i32)
             .map_err(sonora_error)
     }
     fn statistics(&self) -> VoiceProcessingStats {
-        let stats = self.apm.statistics();
+        let Some(apm) = self.apm.as_ref() else {
+            return VoiceProcessingStats::default();
+        };
+        let stats = apm.statistics();
         VoiceProcessingStats {
             echo_return_loss_db: stats.echo_return_loss,
             echo_return_loss_enhancement_db: stats.echo_return_loss_enhancement,
@@ -196,7 +200,7 @@ impl VoiceProcessor for SonoraProcessor {
         }
     }
     fn algorithmic_delay(&self) -> Option<SampleFrames> {
-        self.float_bypass.then_some(SampleFrames::new(0))
+        self.apm.is_none().then_some(SampleFrames::new(0))
     }
 }
 
@@ -240,41 +244,37 @@ fn sonora_error(error: sonora::Error) -> AudioError {
     AudioError::Processing(format!("Sonora processing failed: {error}"))
 }
 
-fn deinterleave(input: &[f32], output: &mut [f32], channels: usize) {
-    let frames = input.len() / channels;
-    for (i, sample) in input.iter().enumerate() {
-        output[(i % channels) * frames + i / channels] = *sample;
+fn deinterleave_stereo(input: &[f32], output: &mut [f32]) {
+    let frames = input.len() / 2;
+    let (left, right) = output.split_at_mut(frames);
+    for (i, frame) in input.as_chunks::<2>().0.iter().enumerate() {
+        left[i] = frame[0];
+        right[i] = frame[1];
     }
 }
-fn interleave(input: &[f32], output: &mut [f32], channels: usize) {
-    let frames = output.len() / channels;
-    for (i, sample) in output.iter_mut().enumerate() {
-        *sample = input[(i % channels) * frames + i / channels];
+
+fn interleave_stereo(input: &[f32], output: &mut [f32]) {
+    let frames = output.len() / 2;
+    let (left, right) = input.split_at(frames);
+    for (i, frame) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        frame[0] = left[i];
+        frame[1] = right[i];
     }
 }
-fn process_planar(
+
+fn process_planar_stereo(
     apm: &mut AudioProcessing,
     input: &[f32],
     output: &mut [f32],
-    channels: usize,
     capture: bool,
 ) -> AudioResult<()> {
-    // Fixed-size references avoid a per-quantum Vec allocation for supported layouts.
-    if channels == 1 {
-        if capture {
-            apm.process_capture_f32(&[input], &mut [output])
-        } else {
-            apm.process_render_f32(&[input], &mut [output])
-        }
+    let (left, right) = input.split_at(input.len() / 2);
+    let midpoint = output.len() / 2;
+    let (out_left, out_right) = output.split_at_mut(midpoint);
+    if capture {
+        apm.process_capture_f32(&[left, right], &mut [out_left, out_right])
     } else {
-        let (left, right) = input.split_at(input.len() / 2);
-        let midpoint = output.len() / 2;
-        let (out_left, out_right) = output.split_at_mut(midpoint);
-        if capture {
-            apm.process_capture_f32(&[left, right], &mut [out_left, out_right])
-        } else {
-            apm.process_render_f32(&[left, right], &mut [out_left, out_right])
-        }
+        apm.process_render_f32(&[left, right], &mut [out_left, out_right])
     }
     .map_err(sonora_error)
 }

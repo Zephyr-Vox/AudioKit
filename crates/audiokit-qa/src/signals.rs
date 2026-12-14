@@ -3,8 +3,8 @@
 //! All generators are pure Rust and seed-deterministic so the entire QA suite runs
 //! offline without external WAV fixtures while still supporting WAV export/import.
 
-use crate::error::{QaError, QaResult};
-use audiokit::{AudioFormat, ChannelLayout};
+use crate::error::QaResult;
+use audiokit::AudioFormat;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
@@ -436,43 +436,4 @@ pub fn write_wav_f32(path: &Path, format: AudioFormat, pcm: &[f32]) -> QaResult<
     }
     writer.finalize()?;
     Ok(())
-}
-
-/// Reads a mono or stereo WAV file (float32 or signed integer 16/24/32) into interleaved `f32`.
-pub fn read_wav_f32(path: &Path) -> QaResult<(AudioFormat, Vec<f32>)> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-    let layout = match spec.channels {
-        1 => ChannelLayout::Mono,
-        2 => ChannelLayout::Stereo,
-        n => {
-            return Err(QaError::InvalidInput(format!(
-                "unsupported WAV channel count: {n}"
-            )));
-        }
-    };
-    let format = AudioFormat::new(spec.sample_rate, layout)?;
-    let samples = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, 32) => {
-            reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?
-        }
-        (hound::SampleFormat::Int, 16) => reader
-            .samples::<i16>()
-            .map(|r| r.map(|v| f32::from(v) / 32_768.0))
-            .collect::<Result<Vec<_>, _>>()?,
-        (hound::SampleFormat::Int, 24) => reader
-            .samples::<i32>()
-            .map(|r| r.map(|v| v as f32 / 8_388_608.0))
-            .collect::<Result<Vec<_>, _>>()?,
-        (hound::SampleFormat::Int, 32) => reader
-            .samples::<i32>()
-            .map(|r| r.map(|v| v as f32 / 2_147_483_648.0))
-            .collect::<Result<Vec<_>, _>>()?,
-        (fmt, bits) => {
-            return Err(QaError::InvalidInput(format!(
-                "unsupported WAV format: {fmt:?} {bits}-bit"
-            )));
-        }
-    };
-    Ok((format, samples))
 }

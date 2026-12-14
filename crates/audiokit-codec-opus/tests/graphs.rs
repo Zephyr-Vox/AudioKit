@@ -126,7 +126,7 @@ fn exact_bit_target_and_invalid_update_preserve_the_last_valid_setting() {
     )
     .unwrap();
     encoder.set_target_bitrate_bps(96_789).unwrap();
-    assert_eq!(encoder.bitrate().unwrap(), opus::Bitrate::Bits(96_789));
+    assert_eq!(encoder.bitrate_bps().unwrap(), Some(96_789));
     assert!(encoder.set_target_bitrate_bps(128_001).is_err());
-    assert_eq!(encoder.bitrate().unwrap(), opus::Bitrate::Bits(96_789));
+    assert_eq!(encoder.bitrate_bps().unwrap(), Some(96_789));
 }

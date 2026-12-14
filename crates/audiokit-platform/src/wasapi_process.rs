@@ -1,12 +1,10 @@
 //! Windows process-tree loopback. COM objects and GetBuffer/ReleaseBuffer remain on one owner thread.
 use crate::cpal::{DeviceDirection, NativeAudioError};
-use crate::ports::{self, CaptureFlags, CaptureIngress, FrameReader, PortTelemetry};
-use audiokit::backend::{CapturePort, CaptureRead};
-use audiokit::resample_format::ResampleBlockFormat as PcmFormat;
-use audiokit::{
-    AudioError, AudioFormat, AudioResult, ClockDomain, ClockTimestamp, SampleFrames,
-    TimestampQuality,
+use crate::ports::{
+    self, CaptureFlags, CaptureIngress, CapturePortAdapter, PortTelemetry, StartupAttachFader,
 };
+use audiokit::backend::{CapturePort, CaptureRead};
+use audiokit::{AudioError, AudioFormat, AudioResult, ClockDomain};
 use std::{
     mem::size_of,
     ptr::NonNull,
@@ -17,19 +15,19 @@ use std::{
         mpsc as std_mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 const MIN_PROCESS_LOOPBACK_BUILD: u32 = 20_348;
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(7);
 const CAPTURE_WAIT_MS: u32 = 100;
+const WASAPI_BUFFER_DURATION_HNS: i64 = 400_000; // 40 ms shared-mode buffer
+const ATTACH_SILENCE_WINDOW_MS: u16 = 100;
+const ATTACH_FADE_MS: u16 = 10;
 
 /// Process loopback port with exclusive raw-frame reader and observable terminal state.
 pub struct WasapiProcessCapture {
-    reader: FrameReader,
-    pending: Option<ports::DeviceFrame>,
-    next_position: Option<u64>,
-    domain: ClockDomain,
+    adapter: CapturePortAdapter,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     telemetry: Arc<PortTelemetry>,
@@ -62,9 +60,7 @@ impl WasapiProcessCapture {
         domain: ClockDomain,
     ) -> Result<Self, NativeAudioError> {
         ensure_supported_windows_build()?;
-        let shape = PcmFormat::new(format.sample_rate_hz(), format.channels(), 20)
-            .map_err(|e| NativeAudioError::UnsupportedConfig(e.to_string()))?;
-        validate_request(process_id, shape)?;
+        validate_request(process_id, format)?;
         if !(20..=500).contains(&queue_ms) {
             return Err(NativeAudioError::UnsupportedConfig(
                 "queue_ms must be 20..=500".into(),
@@ -92,7 +88,7 @@ impl WasapiProcessCapture {
                     return;
                 }
                 let _com = ComRuntime;
-                let state = match start_capture(process_id, include_tree, shape) {
+                let state = match start_capture(process_id, include_tree, format) {
                     Ok(state) => state,
                     Err(e) => {
                         let _ = ready.send(Err(e));
@@ -102,7 +98,7 @@ impl WasapiProcessCapture {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                if let Err(error) = capture_packets(&state, shape, &mut ingress, &worker_stop) {
+                if let Err(error) = capture_packets(&state, format, &mut ingress, &worker_stop) {
                     // This is a worker, not a device callback; retain the precise failure for the host.
                     if let Ok(mut slot) = worker_failure.lock() {
                         *slot = Some(error);
@@ -114,10 +110,7 @@ impl WasapiProcessCapture {
             .map_err(|e| NativeAudioError::Backend(format!("spawn WASAPI worker: {e}")))?;
         match started.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
-                reader,
-                pending: None,
-                next_position: None,
-                domain,
+                adapter: CapturePortAdapter::new(reader, domain),
                 stop,
                 worker: Some(worker),
                 telemetry,
@@ -144,15 +137,15 @@ impl WasapiProcessCapture {
     }
     /// Returns configured native PCM shape, independent of media packetization.
     pub fn format(&self) -> AudioFormat {
-        self.reader.format()
+        self.adapter.format()
     }
     /// Reads one frame with device position, QPC-derived raw timestamp and native flags.
     pub fn read_device_frame(&mut self) -> Option<ports::DeviceFrame> {
-        self.pending.take().or_else(|| self.reader.pop())
+        self.adapter.read_device_frame()
     }
     /// Returns native queue depth in per-channel frames.
     pub fn queued_frames(&self) -> usize {
-        self.reader.queued_frames() + usize::from(self.pending.is_some())
+        self.adapter.queued_frames()
     }
     /// Returns PCM-free health; raw device time is not claimed as mapped host time.
     pub fn telemetry(&self) -> Arc<PortTelemetry> {
@@ -176,54 +169,17 @@ impl WasapiProcessCapture {
 }
 impl CapturePort for WasapiProcessCapture {
     fn format(&self) -> AudioFormat {
-        self.reader.format()
+        self.adapter.format()
     }
     fn read_into(&mut self, output: &mut [f32]) -> AudioResult<Option<CaptureRead>> {
-        let format = self.reader.format();
-        format.frames_in(output.len())?;
-        if output.is_empty() {
-            return Ok(None);
-        }
-        if self.telemetry.snapshot().error_code != 0 {
-            return Err(AudioError::DeviceLost(
-                "WASAPI process loopback capture failed".into(),
-            ));
-        }
-        let Some(first) = self.read_device_frame() else {
-            return Ok(None);
-        };
-        let gap = self
-            .next_position
-            .map(|p| first.sample_position.saturating_sub(p))
-            .unwrap_or(0);
-        let channels = usize::from(format.channels());
-        output[..channels].copy_from_slice(&first.samples[..channels]);
-        let mut frames = 1_u64;
-        let mut next = first.sample_position.wrapping_add(1);
-        for destination in output[channels..].chunks_exact_mut(channels) {
-            let Some(frame) = self.reader.pop() else {
-                break;
-            };
-            if frame.sample_position != next || frame.flags.discontinuity {
-                self.pending = Some(frame);
-                break;
-            }
-            destination.copy_from_slice(&frame.samples[..channels]);
-            frames += 1;
-            next = next.wrapping_add(1);
-        }
-        self.next_position = Some(next);
-        Ok(Some(CaptureRead {
-            frames: SampleFrames::new(frames),
-            gap_before: SampleFrames::new(gap),
-            timestamp: ClockTimestamp {
-                domain: self.domain,
-                sample_position: first.sample_position,
-                monotonic_ns: None,
-                quality: TimestampQuality::Unavailable,
-                uncertainty_ns: None,
-            },
-        }))
+        let failure = Arc::clone(&self.failure);
+        self.adapter.read_into(output, move || {
+            failure
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(ToString::to_string))
+                .unwrap_or_else(|| "WASAPI process loopback capture failed".into())
+        })
     }
     fn stop(&mut self) -> AudioResult<()> {
         WasapiProcessCapture::stop(self)
@@ -236,7 +192,10 @@ impl Drop for WasapiProcessCapture {
 }
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
         Media::Audio,
         System::{
             Com::{
@@ -249,18 +208,15 @@ use windows::{
     },
     core::{Error as WindowsError, HRESULT, IUnknown, Interface, Ref},
 };
-fn validate_request(process_id: u32, format: PcmFormat) -> Result<(), NativeAudioError> {
+fn validate_request(process_id: u32, format: AudioFormat) -> Result<(), NativeAudioError> {
     if process_id == 0 || process_id == std::process::id() {
         return Err(NativeAudioError::UnsupportedConfig(
             "process loopback requires a nonzero PID other than this voice client".to_owned(),
         ));
     }
-    if !matches!(format.channels, 1 | 2)
-        || !matches!(format.ptime_ms, 10 | 20 | 40 | 60)
-        || format.sample_rate == 0
-    {
+    if !matches!(format.channels(), 1 | 2) || format.sample_rate_hz() == 0 {
         return Err(NativeAudioError::UnsupportedConfig(
-            "process loopback supports mono/stereo Opus PCM packet formats".to_owned(),
+            "process loopback supports mono/stereo PCM formats".to_owned(),
         ));
     }
     Ok(())
@@ -344,11 +300,12 @@ struct CaptureState {
 fn start_capture(
     process_id: u32,
     include_process_tree: bool,
-    format: PcmFormat,
+    format: AudioFormat,
 ) -> Result<CaptureState, NativeAudioError> {
     // Only monitor process exit in include mode; in exclude mode the excluded process
     // exiting must not abort system-audio capture. Elevated/PPL targets may deny
-    // OpenProcess(PROCESS_SYNCHRONIZE) while still allowing Windows Audio Service activation.
+    // OpenProcess(PROCESS_SYNCHRONIZE) with ERROR_ACCESS_DENIED while still allowing
+    // Windows Audio Service activation; non-existent PIDs fail immediately.
     let process = if include_process_tree {
         match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process_id) } {
             Ok(handle) => {
@@ -364,7 +321,15 @@ fn start_capture(
                     }
                 }
             }
-            Err(_) => None,
+            Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => None,
+            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                return Err(process_unavailable(process_id));
+            }
+            Err(error) => {
+                return Err(NativeAudioError::Backend(format!(
+                    "open target process {process_id}: {error}"
+                )));
+            }
         }
     } else {
         None
@@ -388,7 +353,7 @@ fn start_capture(
         | Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    let buffer_duration_hns = i64::from(format.ptime_ms) * 20_000;
+    let buffer_duration_hns = WASAPI_BUFFER_DURATION_HNS;
 
     unsafe {
         client
@@ -437,23 +402,23 @@ fn start_capture(
     })
 }
 
-fn pcm16_wave_format(format: PcmFormat) -> Audio::WAVEFORMATEX {
-    let channels = u16::from(format.channels);
+fn pcm16_wave_format(format: AudioFormat) -> Audio::WAVEFORMATEX {
+    let channels = u16::from(format.channels());
+    let sample_rate = format.sample_rate_hz();
     let block_align = channels * 2;
     Audio::WAVEFORMATEX {
         wFormatTag: Audio::WAVE_FORMAT_PCM as u16,
         nChannels: channels,
-        nSamplesPerSec: format.sample_rate,
-        nAvgBytesPerSec: format.sample_rate * u32::from(block_align),
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate * u32::from(block_align),
         nBlockAlign: block_align,
         wBitsPerSample: 16,
         cbSize: 0,
     }
 }
 
-/// Same-thread COM activation owner, also usable by a transitional native host adapter.
-/// Neither the owner nor its client should leave the COM thread that initialized capture.
-pub struct ProcessLoopbackActivation {
+/// Same-thread COM activation owner; never leaves the COM thread that initialized capture.
+struct ProcessLoopbackActivation {
     client: Audio::IAudioClient,
     _operation: Audio::IActivateAudioInterfaceAsyncOperation,
     _completion_handler: Audio::IActivateAudioInterfaceCompletionHandler,
@@ -461,9 +426,7 @@ pub struct ProcessLoopbackActivation {
     _owner_thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl ProcessLoopbackActivation {
-    /// Activates on the current COM-initialized owner thread and retains asynchronous arguments.
-    /// Caller keeps the target process handle live and enforces its capture/permission policy.
-    pub fn activate(process_id: u32, include_process_tree: bool) -> Result<Self, NativeAudioError> {
+    fn activate(process_id: u32, include_process_tree: bool) -> Result<Self, NativeAudioError> {
         ensure_supported_windows_build()?;
         if process_id == 0 || process_id == std::process::id() {
             return Err(NativeAudioError::UnsupportedConfig(
@@ -472,8 +435,7 @@ impl ProcessLoopbackActivation {
         }
         activate_process_loopback(process_id, include_process_tree)
     }
-    /// Borrows the native client for same-thread Initialize/GetService/Start operations.
-    pub fn client(&self) -> &Audio::IAudioClient {
+    fn client(&self) -> &Audio::IAudioClient {
         &self.client
     }
 }
@@ -616,11 +578,15 @@ fn get_activation_result(
 
 fn capture_packets(
     state: &CaptureState,
-    format: PcmFormat,
+    format: AudioFormat,
     ingress: &mut CaptureIngress,
     stop: &AtomicBool,
 ) -> Result<(), NativeAudioError> {
-    let channels = usize::from(format.channels);
+    let channels = usize::from(format.channels());
+    let sample_rate = format.sample_rate_hz();
+    let origin = Instant::now();
+    let mut attach_fader =
+        StartupAttachFader::new(sample_rate, ATTACH_SILENCE_WINDOW_MS, ATTACH_FADE_MS);
     let mut handles = [state._event.0, HANDLE::default()];
     let handle_count = if let Some(ref proc_handle) = state._process {
         handles[1] = proc_handle.0;
@@ -693,7 +659,7 @@ fn capture_packets(
                 // reading as &[u8] requires only 1-byte alignment and avoids unaligned i16 UB.
                 Some(unsafe { slice::from_raw_parts(data, byte_len) })
             };
-            ingress.begin_callback();
+            ingress.begin_callback_at(origin.elapsed().as_nanos().try_into().ok());
             if !native_flags.timestamp_error {
                 ingress.set_device_position(position);
             }
@@ -710,11 +676,12 @@ fn capture_packets(
                         *slot = f32::from(sample) / 32768.0;
                     }
                 }
+                attach_fader.apply_frame(&mut converted[..channels], native_flags.silent);
                 let stamp = if native_flags.timestamp_error {
                     None
                 } else {
                     qpc.checked_mul(100).and_then(|ns| {
-                        ns.checked_add(index as u64 * 1_000_000_000 / u64::from(format.sample_rate))
+                        ns.checked_add(index as u64 * 1_000_000_000 / u64::from(sample_rate))
                     })
                 };
                 let flags = CaptureFlags {
@@ -838,7 +805,7 @@ mod tests {
 
     #[test]
     fn capture_pcm_format_uses_negotiated_rate_and_layout() {
-        let format = PcmFormat::new(48_000, 2, 20).unwrap();
+        let format = AudioFormat::new(48_000, audiokit::ChannelLayout::Stereo).unwrap();
         let wave = pcm16_wave_format(format);
         let actual = unsafe {
             (
@@ -855,10 +822,11 @@ mod tests {
 
     #[test]
     fn process_capture_rejects_empty_or_self_targets_and_invalid_layouts() {
-        let format = PcmFormat::new(48_000, 1, 20).unwrap();
+        let format = AudioFormat::new(48_000, audiokit::ChannelLayout::Mono).unwrap();
+        let three_ch = AudioFormat::new(48_000, audiokit::ChannelLayout::Discrete(3)).unwrap();
         assert!(validate_request(0, format).is_err());
         assert!(validate_request(std::process::id(), format).is_err());
-        assert!(validate_request(42, PcmFormat::new(48_000, 3, 20).unwrap()).is_err());
+        assert!(validate_request(42, three_ch).is_err());
         assert!(validate_request(42, format).is_ok());
     }
 }

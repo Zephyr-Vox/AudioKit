@@ -7,7 +7,7 @@ use audiokit::clock::SampleRateEstimator;
 use audiokit::graph::{GraphState, receive::*, render::*};
 use audiokit::limiter::{LimiterConfig, MasterLimiter};
 use audiokit::mix::{MixConfig, SourceGainSmoother};
-use audiokit::resample::{PcmResampler, QueueDriftController, ResamplerConfig, ResamplerQuality};
+use audiokit::resample::{PcmResampler, ResamplerConfig, ResamplerQuality};
 use audiokit::resample_format::ResampleBlockFormat;
 use audiokit::stream_resample::ContinuousResampler;
 use audiokit::{
@@ -262,14 +262,13 @@ fn continuous_resampler_same_rate_reports_zero_eof_padding() {
     );
 }
 
-/// Bug: `PcmResampler::process_i16` pads short `HighQuality` (`Async::new_sinc`) output
-/// blocks with hard trailing zeros mid-stream (`output.resize(..., 0)`), creating clicks
-/// and sample-count drift.
+/// Regression: `PcmResampler::process_f32` does not pad short `HighQuality` (`Async::new_sinc`)
+/// output blocks with hard trailing zeros mid-stream.
 #[test]
-fn pcm_resampler_high_quality_i16_does_not_pad_short_blocks_with_zeros() {
+fn pcm_resampler_high_quality_does_not_pad_short_blocks_with_zeros() {
     let input_fmt = ResampleBlockFormat::new(44_100, 1, 10).unwrap();
     let output_fmt = ResampleBlockFormat::new(48_000, 1, 10).unwrap();
-    let mut r_i16 = PcmResampler::new_with_config(
+    let mut resampler = PcmResampler::new_with_config(
         input_fmt,
         output_fmt,
         ResamplerConfig {
@@ -278,19 +277,17 @@ fn pcm_resampler_high_quality_i16_does_not_pad_short_blocks_with_zeros() {
         },
     )
     .unwrap();
-    let dc = vec![10_000_i16; input_fmt.interleaved_samples()];
-    // Block 0 produces < 480 frames due to async filter startup; subsequent steady-state
-    // blocks can also produce 479 frames. Any zero-padding creates a hard step to 0.
+    let dc = vec![0.3_f32; input_fmt.interleaved_samples()];
     let mut saw_nonzero = false;
     for i in 0..40 {
-        let out = r_i16.process_i16(&dc).unwrap();
-        let last_nonzero = out.iter().rposition(|&s| s.abs() > 100);
+        let out = resampler.process_f32(&dc).unwrap();
+        let last_nonzero = out.iter().rposition(|&s| s.abs() > 0.003);
         if let Some(pos) = last_nonzero {
             saw_nonzero = true;
             assert_eq!(
                 pos,
                 out.len() - 1,
-                "HighQuality process_i16 appended {} trailing zeros after active DC on block {i}",
+                "HighQuality process_f32 appended {} trailing zeros after active DC on block {i}",
                 out.len() - 1 - pos
             );
         }
@@ -331,21 +328,6 @@ fn high_quality_resampler_attenuates_near_nyquist_aliasing_on_downsample() {
     assert!(
         db < -60.0,
         "HighQuality 48->16 kHz resampler leaked heavy 8.2 kHz alias: steady RMS = {db:.1} dBFS (expected < -60 dBFS)"
-    );
-}
-
-/// Bug: `QueueDriftController` hardcodes a `100 ms` recovery gate that breaks valid
-/// `QueueClockConfig` targets `> 100 ms` (e.g., 150 ms) and swallows errors without resetting.
-#[test]
-fn queue_drift_controller_respects_target_over_100ms() {
-    let format = ResampleBlockFormat::new(48_000, 2, 20).unwrap();
-    // 150 ms target in stereo 48 kHz = 14,400 interleaved samples (valid under QueueClockConfig).
-    let mut controller = QueueDriftController::new(format, 14_400, 500).unwrap();
-    // Empty queue (0 ms) with target 150 ms needs positive speedup, not Recovering -> 0 ppm.
-    let (ppm, _) = controller.correction_ppm(0);
-    assert!(
-        ppm > 0,
-        "empty queue with target_ms=150 returned ppm={ppm}, expected positive speedup"
     );
 }
 

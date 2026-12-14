@@ -1042,7 +1042,6 @@ fn measure_resampler_aliasing(quality: ResamplerQuality) -> QaResult<Option<f64>
         ResamplerConfig {
             quality,
             max_delay_ms: 15,
-            ..ResamplerConfig::default()
         },
     )?;
     // 19 kHz tone @ 48 kHz is strictly above 16 kHz Nyquist (8 kHz) and must be strongly rejected.
@@ -2097,7 +2096,6 @@ fn scenario_multithreaded_spsc_concurrency(options: &SuiteOptions) -> QaResult<S
     let play_telemetry = play_writer.telemetry();
     let produced_total_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-    let stop = Arc::new(AtomicBool::new(false));
     let capture_done = Arc::new(AtomicBool::new(false));
     let worker_done = Arc::new(AtomicBool::new(false));
     let captured_out: Arc<Mutex<Vec<f32>>> =
@@ -2155,7 +2153,6 @@ fn scenario_multithreaded_spsc_concurrency(options: &SuiteOptions) -> QaResult<S
     // Thread 2: Audio worker owning CaptureGraph + Opus + ReceiveGraph + FrameWriter.
     let worker_cap_done = Arc::clone(&capture_done);
     let worker_done_clone = Arc::clone(&worker_done);
-    let worker_stop = Arc::clone(&stop);
     let worker_produced = Arc::clone(&produced_total_frames);
     let worker_thread = thread::Builder::new()
         .name("qa-audio-worker".into())
@@ -2201,7 +2198,7 @@ fn scenario_multithreaded_spsc_concurrency(options: &SuiteOptions) -> QaResult<S
             let mut worker_allocs = AllocStats::default();
             let mut worker_calls = 0_u64;
 
-            while !worker_stop.load(Ordering::Acquire) {
+            loop {
                 native_buf.clear();
                 while native_buf.len() < 960 * 2 {
                     let Some(frame) = cap_reader.pop() else {

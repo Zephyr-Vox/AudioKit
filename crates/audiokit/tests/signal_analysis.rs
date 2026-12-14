@@ -3,13 +3,13 @@
 use audiokit::diagnostics::{AudioAnalysisError, AudioDiagnosticsConfig, AudioSignalAnalyzer};
 
 #[test]
-fn integer_analysis_preserves_channel_boundaries_and_signed_full_scale() {
+fn analysis_preserves_channel_boundaries_and_signed_full_scale() {
     let mut analyzer = AudioSignalAnalyzer::new(AudioDiagnosticsConfig {
         discontinuity_threshold_q15: 1,
     });
-    let frame = [i16::MIN, i16::MAX];
+    let frame = [-1.0_f32, 1.0_f32];
     for _ in 0..2 {
-        let metrics = analyzer.observe_i16_frame(&frame, 48_000, 2).unwrap();
+        let metrics = analyzer.observe_f32_frame(&frame, 48_000, 2).unwrap();
         assert_eq!(metrics.peak_q15, 32_768);
         assert_eq!(metrics.full_scale_samples, 2);
         assert_eq!(metrics.discontinuity_candidates, 0);
@@ -17,7 +17,7 @@ fn integer_analysis_preserves_channel_boundaries_and_signed_full_scale() {
     analyzer.reset_history();
     assert_eq!(
         analyzer
-            .observe_i16_frame(&[0, 0], 48_000, 2)
+            .observe_f32_frame(&[0.0, 0.0], 48_000, 2)
             .unwrap()
             .discontinuity_candidates,
         0
@@ -35,11 +35,11 @@ fn analysis_rejects_bad_input_without_poisoning_history() {
         Err(AudioAnalysisError::NonFiniteSample)
     );
     assert_eq!(
-        analyzer.observe_i16_frame(&[1], 48_000, 2),
+        analyzer.observe_f32_frame(&[1.0], 48_000, 2),
         Err(AudioAnalysisError::IncompleteInterleavedFrame)
     );
     assert_eq!(
-        analyzer.observe_i16_frame(&[], 0, 1),
+        analyzer.observe_f32_frame(&[], 0, 1),
         Err(AudioAnalysisError::InvalidFormat)
     );
     assert_eq!(

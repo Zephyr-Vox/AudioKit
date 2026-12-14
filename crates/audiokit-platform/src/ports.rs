@@ -1,6 +1,10 @@
 //! Fixed-size frame handoff. Endpoints are exclusive, preallocated and never cloned.
+use audiokit::backend::CaptureRead;
 use audiokit::spsc::{self, Consumer, Producer};
-use audiokit::{AudioError, AudioFormat, AudioResult, SampleFrames};
+use audiokit::{
+    AudioError, AudioFormat, AudioResult, ClockDomain, ClockTimestamp, SampleFrames,
+    TimestampQuality,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -246,7 +250,7 @@ impl FrameWriter {
         if self.telemetry.snapshot().stopped {
             return Err(AudioError::Cancelled);
         }
-        let frames = self.format.frames_in(pcm.len())?;
+        let _ = self.format.frames_in(pcm.len())?;
         if !pcm.iter().all(|s| s.is_finite()) {
             return Err(AudioError::InvalidFrame("non-finite playback PCM".into()));
         }
@@ -260,7 +264,6 @@ impl FrameWriter {
             }
             accepted += 1;
         }
-        let _ = frames;
         // An unaccepted suffix is returned to the caller as backpressure for retry, not dropped.
         self.telemetry
             .high_water
@@ -381,4 +384,202 @@ pub fn playback_pair(
             telemetry,
         },
     ))
+}
+
+/// Shared worker-side `CapturePort` reader state reused by CPAL, WASAPI process loopback, and
+/// virtual headless capture ports so discontinuity/gap/timestamp semantics stay identical.
+pub(crate) struct CapturePortAdapter {
+    reader: FrameReader,
+    pending: Option<DeviceFrame>,
+    next_position: Option<u64>,
+    domain: ClockDomain,
+}
+
+impl CapturePortAdapter {
+    pub(crate) fn new(reader: FrameReader, domain: ClockDomain) -> Self {
+        Self {
+            reader,
+            pending: None,
+            next_position: None,
+            domain,
+        }
+    }
+
+    pub(crate) fn format(&self) -> AudioFormat {
+        self.reader.format()
+    }
+
+    pub(crate) fn telemetry(&self) -> Arc<PortTelemetry> {
+        self.reader.telemetry()
+    }
+
+    pub(crate) fn read_device_frame(&mut self) -> Option<DeviceFrame> {
+        self.pending.take().or_else(|| self.reader.pop())
+    }
+
+    #[cfg_attr(
+        not(any(
+            feature = "native-cpal",
+            all(windows, feature = "windows-process-loopback")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn queued_frames(&self) -> usize {
+        self.reader.queued_frames() + usize::from(self.pending.is_some())
+    }
+
+    pub(crate) fn read_into(
+        &mut self,
+        output: &mut [f32],
+        error_detail: impl FnOnce() -> String,
+    ) -> AudioResult<Option<CaptureRead>> {
+        let format = self.reader.format();
+        format.frames_in(output.len())?;
+        if output.is_empty() {
+            return Ok(None);
+        }
+        if self.reader.telemetry().snapshot().error_code != 0 {
+            return Err(AudioError::DeviceLost(error_detail()));
+        }
+        let Some(first) = self.read_device_frame() else {
+            return Ok(None);
+        };
+        let gap = self
+            .next_position
+            .map(|p| first.sample_position.saturating_sub(p))
+            .unwrap_or(0);
+        let channels = usize::from(format.channels());
+        output[..channels].copy_from_slice(&first.samples[..channels]);
+        let mut frames = 1_u64;
+        let mut next = first.sample_position.wrapping_add(1);
+        for destination in output[channels..].chunks_exact_mut(channels) {
+            let Some(frame) = self.reader.pop() else {
+                break;
+            };
+            if frame.sample_position != next || frame.flags.discontinuity {
+                self.pending = Some(frame);
+                break;
+            }
+            destination.copy_from_slice(&frame.samples[..channels]);
+            frames += 1;
+            next = next.wrapping_add(1);
+        }
+        self.next_position = Some(next);
+        let quality = if first.host_handoff_ns.is_some() {
+            TimestampQuality::Estimated
+        } else {
+            TimestampQuality::Unavailable
+        };
+        Ok(Some(CaptureRead {
+            frames: SampleFrames::new(frames),
+            gap_before: SampleFrames::new(gap),
+            timestamp: ClockTimestamp {
+                domain: self.domain,
+                sample_position: first.sample_position,
+                monotonic_ns: first.host_handoff_ns,
+                quality,
+                uncertainty_ns: None,
+            },
+        }))
+    }
+}
+
+/// Time-bounded startup attach fader for virtual loopback streams (e.g. Windows 11
+/// `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) that emit ~31 ms of ±1 LSB attach silence followed by
+/// an abrupt mid-waveform step. After the bounded attach window elapses, passes all samples
+/// (including very quiet audio) through bit-exact with zero amplitude gating.
+#[cfg_attr(
+    not(all(windows, feature = "windows-process-loopback")),
+    allow(dead_code)
+)]
+pub(crate) struct StartupAttachFader {
+    window_remaining_frames: u64,
+    fade_total_frames: usize,
+    fade_progress: usize,
+    resolved: bool,
+}
+
+#[cfg_attr(
+    not(all(windows, feature = "windows-process-loopback")),
+    allow(dead_code)
+)]
+impl StartupAttachFader {
+    const NOISE_FLOOR: f32 = 2.0 / 32_768.0; // ±2 LSB (~-84 dBFS)
+
+    pub(crate) fn new(sample_rate_hz: u32, attach_window_ms: u16, fade_ms: u16) -> Self {
+        let window_remaining_frames =
+            u64::from(sample_rate_hz) * u64::from(attach_window_ms) / 1_000;
+        let fade_total_frames =
+            ((u64::from(sample_rate_hz) * u64::from(fade_ms)) / 1_000).max(1) as usize;
+        Self {
+            window_remaining_frames,
+            fade_total_frames,
+            fade_progress: 0,
+            resolved: false,
+        }
+    }
+
+    pub(crate) fn apply_frame(&mut self, samples: &mut [f32], silent_flag: bool) {
+        if !self.resolved {
+            if self.window_remaining_frames > 0 {
+                self.window_remaining_frames -= 1;
+                if silent_flag || samples.iter().all(|s| s.abs() <= Self::NOISE_FLOOR) {
+                    samples.fill(0.0);
+                    return;
+                }
+                // First real audio onset inside the attach window: smoothly ramp in from 0.
+                self.resolved = true;
+            } else {
+                // Attach window elapsed cleanly: pass all subsequent audio through untouched.
+                self.resolved = true;
+                self.fade_progress = self.fade_total_frames;
+                return;
+            }
+        }
+        if self.fade_progress < self.fade_total_frames {
+            let gain = self.fade_progress as f32 / self.fade_total_frames as f32;
+            for sample in samples {
+                *sample *= gain;
+            }
+            self.fade_progress += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_attach_fader_smooths_initial_step_and_passes_quiet_audio_after_window() {
+        let mut fader = StartupAttachFader::new(48_000, 100, 10);
+        // Simulate 32 ms of ±1 LSB virtual loopback attach silence.
+        for _ in 0..1_536 {
+            let mut frame = [1.0 / 32_768.0, -1.0 / 32_768.0];
+            fader.apply_frame(&mut frame, false);
+            assert_eq!(frame, [0.0, 0.0]);
+        }
+        // Abrupt mid-waveform step to +0.5 must ramp smoothly over 10 ms (480 frames).
+        let mut prev = 0.0_f32;
+        let mut max_step = 0.0_f32;
+        for _ in 0..600 {
+            let mut frame = [0.5_f32, 0.5_f32];
+            fader.apply_frame(&mut frame, false);
+            max_step = max_step.max((frame[0] - prev).abs());
+            prev = frame[0];
+        }
+        assert!(max_step < 0.005, "attach step was not smoothed: {max_step}");
+        assert!((prev - 0.5).abs() < 1e-6);
+
+        // Separate stream with continuous quiet -70 dBFS audio: once the 100 ms window expires,
+        // quiet audio must pass through bit-exact without permanent amplitude gating.
+        let mut quiet_fader = StartupAttachFader::new(48_000, 100, 10);
+        for _ in 0..4_800 {
+            let mut frame = [0.0, 0.0];
+            quiet_fader.apply_frame(&mut frame, true);
+        }
+        let mut quiet = [3.0e-4_f32, -3.0e-4_f32]; // ~ -70 dBFS
+        quiet_fader.apply_frame(&mut quiet, false);
+        assert_eq!(quiet, [3.0e-4_f32, -3.0e-4_f32]);
+    }
 }

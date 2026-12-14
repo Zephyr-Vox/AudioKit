@@ -1,11 +1,8 @@
-//! Opaque source identity and clock-tagged PCM, without server-specific metadata.
+//! Opaque source identity and clock timestamps, without server-specific metadata.
 
-use crate::{AudioError, AudioFormat, AudioResult, SampleFrames};
+use crate::{AudioError, AudioResult};
 use serde::{Deserialize, Serialize};
-use std::{
-    num::{NonZeroU16, NonZeroU64},
-    ops::Range,
-};
+use std::num::{NonZeroU16, NonZeroU64};
 
 /// A nonzero opaque source identity chosen by the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -161,111 +158,20 @@ impl ClockTimestamp {
     }
 }
 
-/// Identity and timing preserved with each block, including aggregate render blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockContext {
-    /// None for an aggregate mix or an anonymous local source.
-    pub source: Option<SourceKey>,
-    /// Stream/device generation; sample cursors restart only with a new epoch.
-    pub epoch: StreamEpoch,
-    /// First sample timing, including an explicit unavailable state.
-    pub timestamp: ClockTimestamp,
-}
-
-/// An owned interleaved f32 PCM block for workers, not device callbacks.
-///
-/// Magnitudes above unity are retained for limiter diagnostics. Construction
-/// rejects non-finite PCM, incomplete layouts and overflowing sample ranges.
-#[derive(Debug, Clone)]
-pub struct AudioBlock {
-    format: AudioFormat,
-    context: BlockContext,
-    samples: Vec<f32>,
-    frames: SampleFrames,
-}
-
-impl AudioBlock {
-    /// Takes ownership of already allocated PCM and validates its format, range and timing.
-    pub fn new(format: AudioFormat, context: BlockContext, samples: Vec<f32>) -> AudioResult<Self> {
-        context.timestamp.validate()?;
-        let frames = format.frames_in(samples.len())?;
-        if samples.iter().any(|sample| !sample.is_finite()) {
-            return Err(AudioError::InvalidFrame(
-                "PCM contains NaN or infinity".into(),
-            ));
-        }
-        context
-            .timestamp
-            .sample_position
-            .checked_add(frames.get())
-            .ok_or_else(|| AudioError::InvalidFrame("sample range overflow".into()))?;
-        Ok(Self {
-            format,
-            context,
-            samples,
-            frames,
-        })
-    }
-    /// Returns the validated PCM format.
-    pub const fn format(&self) -> AudioFormat {
-        self.format
-    }
-    /// Returns source/epoch/time metadata without inspecting a transport protocol.
-    pub const fn context(&self) -> BlockContext {
-        self.context
-    }
-    /// Returns the per-channel length, which is independent of encoded-packet duration.
-    pub const fn frames(&self) -> SampleFrames {
-        self.frames
-    }
-    /// Returns the first..end per-channel sample range in this block's clock domain.
-    pub fn sample_range(&self) -> Range<u64> {
-        self.context.timestamp.sample_position
-            ..self.context.timestamp.sample_position + self.frames.get()
-    }
-    /// Borrows interleaved PCM, including magnitudes above unity.
-    pub fn samples(&self) -> &[f32] {
-        &self.samples
-    }
-    /// Consumes this worker-owned block and returns its sample allocation.
-    pub fn into_samples(self) -> Vec<f32> {
-        self.samples
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ChannelLayout;
-    fn context(position: u64) -> BlockContext {
-        BlockContext {
-            source: None,
-            epoch: StreamEpoch(4),
-            timestamp: ClockTimestamp {
-                domain: ClockDomain::new(1).unwrap(),
-                sample_position: position,
-                monotonic_ns: None,
-                quality: TimestampQuality::Unavailable,
-                uncertainty_ns: None,
-            },
-        }
-    }
-    #[test]
-    fn block_preserves_overdrive_and_rejects_invalid_pcm_or_ranges() {
-        let format = AudioFormat::new(48_000, ChannelLayout::Stereo).unwrap();
-        let block = AudioBlock::new(format, context(12), vec![2.0, -2.0, 0.0, 0.0]).unwrap();
-        assert_eq!(block.frames().get(), 2);
-        assert_eq!(block.sample_range(), 12..14);
-        assert_eq!(block.samples()[0], 2.0);
-        assert!(AudioBlock::new(format, context(0), vec![0.0]).is_err());
-        assert!(AudioBlock::new(format, context(0), vec![f32::NAN, 0.0]).is_err());
-        assert!(AudioBlock::new(format, context(u64::MAX), vec![0.0, 0.0]).is_err());
-    }
     #[test]
     fn timestamps_and_identifiers_do_not_accept_fabricated_values() {
         assert!(SourceId::new(0).is_err());
         assert!(serde_json::from_str::<StreamId>("0").is_err());
-        let mut timestamp = context(0).timestamp;
+        let mut timestamp = ClockTimestamp {
+            domain: ClockDomain::new(1).unwrap(),
+            sample_position: 0,
+            monotonic_ns: None,
+            quality: TimestampQuality::Unavailable,
+            uncertainty_ns: None,
+        };
         timestamp.quality = TimestampQuality::Measured;
         assert!(timestamp.validate().is_err());
         timestamp.monotonic_ns = Some(50);

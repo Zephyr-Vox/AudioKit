@@ -131,19 +131,14 @@ impl OpusEncoder {
         Ok(())
     }
 
-    /// Compatibility boundary for hosts still supplying protected i16 PCM; allocates one packet.
-    pub fn encode_i16(&mut self, pcm: &[i16]) -> AudioResult<Vec<u8>> {
-        self.validate_buffers(pcm.len(), self.max_payload)?;
-        let mut output = vec![0; self.max_payload];
-        let written = self.encoder.encode(pcm, &mut output).map_err(backend)?;
-        output.truncate(written);
-        Ok(output)
+    /// Reads the applied target bitrate in bits/second, or `None` when using automatic/max mode.
+    pub fn bitrate_bps(&mut self) -> AudioResult<Option<u32>> {
+        match self.encoder.get_bitrate().map_err(backend)? {
+            Bitrate::Bits(bps) if bps > 0 => Ok(Some(bps as u32)),
+            _ => Ok(None),
+        }
     }
 
-    /// Reads applied libopus bitrate for diagnostics; requires the owning worker.
-    pub fn bitrate(&mut self) -> AudioResult<Bitrate> {
-        self.encoder.get_bitrate().map_err(backend)
-    }
     /// Applies an exact bit/s target without silently rounding to the configuration's kbps units.
     /// Profile limits and a 10% payload headroom are enforced before touching codec state.
     pub fn set_target_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
@@ -167,29 +162,6 @@ impl OpusEncoder {
         self.encoder
             .set_bitrate(Bitrate::Bits(bits_per_second as i32))
             .map_err(backend)
-    }
-    /// Reads the applied FEC control, not whether an individual packet contains redundancy.
-    pub fn in_band_fec(&mut self) -> AudioResult<bool> {
-        self.encoder.get_inband_fec().map_err(backend)
-    }
-    /// Reads the applied loss-estimation percentage.
-    pub fn expected_packet_loss_percent(&mut self) -> AudioResult<i32> {
-        self.encoder.get_packet_loss_perc().map_err(backend)
-    }
-    /// Sets optional libopus CPU/quality complexity, 0..=10, on the owning worker.
-    pub fn set_complexity(&mut self, complexity: u8) -> AudioResult<()> {
-        if complexity > 10 {
-            return Err(AudioError::InvalidConfig(
-                "Opus complexity must be 0..=10".into(),
-            ));
-        }
-        self.encoder
-            .set_complexity(i32::from(complexity))
-            .map_err(backend)
-    }
-    /// Reports the applied complexity rather than assuming a libopus default.
-    pub fn complexity(&mut self) -> AudioResult<i32> {
-        self.encoder.get_complexity().map_err(backend)
     }
 }
 
@@ -272,22 +244,6 @@ impl OpusDecoder {
             ));
         }
         Ok((payload, fec))
-    }
-
-    /// Legacy i16 boundary; allocates a single fixed-duration frame, with identical libopus calls.
-    pub fn decode_i16(&mut self, request: DecodeRequest<'_>) -> AudioResult<Vec<i16>> {
-        let (payload, fec) = self.validate_request(request, self.samples)?;
-        let mut output = vec![0; self.samples];
-        let frames = self
-            .decoder
-            .decode(payload, &mut output, fec)
-            .map_err(backend)?;
-        if frames as u64 != self.frames.get() {
-            return Err(AudioError::Processing(
-                "Opus produced an unexpected duration".into(),
-            ));
-        }
-        Ok(output)
     }
 }
 

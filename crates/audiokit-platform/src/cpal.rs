@@ -1,12 +1,10 @@
 //! Optional CPAL device discovery, error categories and exclusive native ports.
 use crate::ports::{
-    self, CaptureFlags, CaptureIngress, FrameReader, FrameWriter, PlaybackEgress, PortTelemetry,
+    self, CaptureFlags, CaptureIngress, CapturePortAdapter, FrameReader, FrameWriter,
+    PlaybackEgress, PortTelemetry,
 };
 use audiokit::backend::{CapturePort, CaptureRead, PlaybackPort};
-use audiokit::{
-    AudioError, AudioFormat, AudioResult, ChannelLayout, ClockDomain, ClockTimestamp, SampleFrames,
-    TimestampQuality,
-};
+use audiokit::{AudioError, AudioFormat, AudioResult, ChannelLayout, ClockDomain, SampleFrames};
 use cpal::traits::StreamTrait;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{FromSample, Sample, SampleFormat};
@@ -63,22 +61,8 @@ pub enum NativeAudioError {
     Backend(String),
 }
 
-/// A stable, serializable description of one native device.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct AudioDeviceInfo {
-    /// Stable CPAL device identifier.
-    pub id: String,
-    /// Human-readable device name.
-    pub name: String,
-    /// Whether the device supports capture.
-    pub input: bool,
-    /// Whether the device supports playback.
-    pub output: bool,
-    /// Whether this is the current default input device.
-    pub default_input: bool,
-    /// Whether this is the current default output device.
-    pub default_output: bool,
-}
+/// Stable, serializable description of one native audio endpoint (unified with [`crate::host::DeviceDescriptor`]).
+pub type AudioDeviceInfo = crate::host::DeviceDescriptor;
 
 /// Lists devices from the default platform audio host.
 pub fn list_devices() -> Result<Vec<AudioDeviceInfo>, NativeAudioError> {
@@ -318,11 +302,8 @@ pub fn playback_callback<T: Sample + FromSample<f32>>(
 /// CPAL capture/endpoint port; callbacks retain their producer until stream teardown.
 pub struct CpalCapture {
     stream: Option<cpal::Stream>,
-    reader: FrameReader,
+    adapter: CapturePortAdapter,
     telemetry: Arc<PortTelemetry>,
-    pending: Option<ports::DeviceFrame>,
-    next_position: Option<u64>,
-    domain: ClockDomain,
     origin: Instant,
 }
 impl CpalCapture {
@@ -391,11 +372,8 @@ impl CpalCapture {
             .map_err(|e| map_cpal_error(e, Some(direction)))?;
         Ok(Self {
             stream: Some(stream),
-            reader,
+            adapter: CapturePortAdapter::new(reader, domain),
             telemetry,
-            pending: None,
-            next_position: None,
-            domain,
             origin,
         })
     }
@@ -405,15 +383,15 @@ impl CpalCapture {
     }
     /// Returns the native capture format without a packet-duration restriction.
     pub fn native_format(&self) -> AudioFormat {
-        self.reader.format()
+        self.adapter.format()
     }
     /// Pops one raw native frame including raw device timestamp/flags.
     pub fn read_device_frame(&mut self) -> Option<ports::DeviceFrame> {
-        self.pending.take().or_else(|| self.reader.pop())
+        self.adapter.read_device_frame()
     }
     /// Returns queued native frames.
     pub fn queued_frames(&self) -> usize {
-        self.reader.queued_frames() + usize::from(self.pending.is_some())
+        self.adapter.queued_frames()
     }
     /// Returns nanoseconds in the same host origin as DeviceFrame.host_handoff_ns.
     pub fn host_elapsed_ns(&self) -> u64 {
@@ -429,52 +407,8 @@ impl CapturePort for CpalCapture {
         self.native_format()
     }
     fn read_into(&mut self, output: &mut [f32]) -> AudioResult<Option<CaptureRead>> {
-        let format = self.native_format();
-        format.frames_in(output.len())?;
-        if output.is_empty() {
-            return Ok(None);
-        }
-        if self.telemetry.snapshot().error_code != 0 {
-            return Err(AudioError::DeviceLost(
-                "CPAL capture callback failed".into(),
-            ));
-        }
-        let Some(first) = self.read_device_frame() else {
-            return Ok(None);
-        };
-        let gap = self
-            .next_position
-            .map(|p| first.sample_position.saturating_sub(p))
-            .unwrap_or(0);
-        let channels = usize::from(format.channels());
-        output[..channels].copy_from_slice(&first.samples[..channels]);
-        let mut frames = 1_u64;
-        let mut next = first.sample_position.wrapping_add(1);
-        for destination in output[channels..].chunks_exact_mut(channels) {
-            let Some(frame) = self.reader.pop() else {
-                break;
-            };
-            if frame.sample_position != next || frame.flags.discontinuity {
-                self.pending = Some(frame);
-                break;
-            }
-            destination.copy_from_slice(&frame.samples[..channels]);
-            frames += 1;
-            next = next.wrapping_add(1);
-        }
-        self.next_position = Some(next);
-        // CPAL raw clock is not mapped to the host's monotonic epoch. Do not mark it measured.
-        Ok(Some(CaptureRead {
-            frames: SampleFrames::new(frames),
-            gap_before: SampleFrames::new(gap),
-            timestamp: ClockTimestamp {
-                domain: self.domain,
-                sample_position: first.sample_position,
-                monotonic_ns: None,
-                quality: TimestampQuality::Unavailable,
-                uncertainty_ns: None,
-            },
-        }))
+        self.adapter
+            .read_into(output, || "CPAL capture callback failed".into())
     }
     fn stop(&mut self) -> AudioResult<()> {
         self.stream.take();
@@ -494,7 +428,6 @@ pub struct CpalPlayback {
     writer: FrameWriter,
     reference: Option<FrameReader>,
     telemetry: Arc<PortTelemetry>,
-    sample_format: SampleFormat,
 }
 impl CpalPlayback {
     /// Opens a device using millisecond queue/prebuffer settings; neither is tied to ptime.
@@ -563,7 +496,6 @@ impl CpalPlayback {
             writer,
             reference: Some(reference),
             telemetry,
-            sample_format,
         })
     }
     /// Takes the actual-presented reference once for an independent AEC worker.
@@ -577,10 +509,6 @@ impl CpalPlayback {
     /// Returns native queue depth, in per-channel frames.
     pub fn queued_frames(&self) -> usize {
         self.writer.queued_frames()
-    }
-    /// Returns the chosen device sample representation.
-    pub fn sample_format(&self) -> SampleFormat {
-        self.sample_format
     }
 }
 impl PlaybackPort for CpalPlayback {

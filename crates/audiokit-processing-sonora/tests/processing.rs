@@ -91,12 +91,12 @@ fn malformed_quantum_is_rejected_before_backend_history_changes() {
 }
 
 #[test]
-fn accepted_i16_path_is_bit_exact_against_frozen_client_sonora_configuration() {
+fn f32_path_is_bit_exact_against_frozen_client_sonora_configuration() {
     use sonora::config::{
         GainController2, HighPassFilter, MaxProcessingRate, NoiseSuppression, Pipeline,
     };
     use sonora::{AudioProcessing, Config, StreamConfig};
-    // Independent construction of the pre-extraction default configuration.
+    // Independent construction of the default Sonora configuration.
     let reference_config = Config {
         pipeline: Pipeline {
             maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
@@ -125,19 +125,19 @@ fn accepted_i16_path_is_bit_exact_against_frozen_client_sonora_configuration() {
         let input = (0..480)
             .map(|i| {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let noise = ((seed >> 16) as i32 - 32_768) / 16;
+                let noise = (((seed >> 16) as i32 - 32_768) as f32 / 32_768.0) / 16.0;
                 let signal = (std::f32::consts::TAU * 440.0 * (block * 480 + i) as f32 / 48_000.0)
                     .sin()
-                    * 8_000.0;
-                signal as i16 + noise as i16
+                    * 0.25;
+                (signal + noise).clamp(-1.0, 1.0)
             })
             .collect::<Vec<_>>();
-        let mut expected = vec![0; 480];
+        let mut expected = vec![0.0_f32; 480];
         reference
-            .process_capture_i16(&input, &mut expected)
+            .process_capture_f32(&[&input], &mut [&mut expected])
             .unwrap();
         let mut actual = input.clone();
-        backend.process_capture_i16_10ms(&mut actual).unwrap();
+        backend.process_capture(&mut actual).unwrap();
         assert_eq!(actual, expected, "baseline changed in block {block}");
     }
 }

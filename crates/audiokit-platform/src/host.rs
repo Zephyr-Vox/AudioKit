@@ -5,13 +5,11 @@
 //! desktop capture plug into the exact same [`AudioHost`] trait cleanly later.
 
 use crate::ports::{
-    self, CaptureIngress, DeviceFrame, FrameReader, FrameWriter, PlaybackEgress, PortTelemetry,
+    self, CaptureIngress, CapturePortAdapter, FrameReader, FrameWriter, PlaybackEgress,
+    PortTelemetry,
 };
 use audiokit::backend::{CapturePort, CaptureRead, PlaybackPort};
-use audiokit::{
-    AudioError, AudioFormat, AudioResult, ClockDomain, ClockTimestamp, SampleFrames,
-    TimestampQuality,
-};
+use audiokit::{AudioError, AudioFormat, AudioResult, ClockDomain, SampleFrames};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -32,20 +30,6 @@ pub struct DeviceDescriptor {
     pub default_input: bool,
     /// Whether this is the current system default output endpoint.
     pub default_output: bool,
-}
-
-#[cfg(feature = "native-cpal")]
-impl From<crate::cpal::AudioDeviceInfo> for DeviceDescriptor {
-    fn from(value: crate::cpal::AudioDeviceInfo) -> Self {
-        Self {
-            id: value.id,
-            name: value.name,
-            input: value.input,
-            output: value.output,
-            default_input: value.default_input,
-            default_output: value.default_output,
-        }
-    }
 }
 
 /// Target selector for local desktop/application audio loopback capture.
@@ -179,10 +163,7 @@ impl AudioHost for NativeAudioHost {
     fn list_devices(&self) -> Result<Vec<DeviceDescriptor>, AudioHostError> {
         #[cfg(feature = "native-cpal")]
         {
-            Ok(crate::cpal::list_devices()?
-                .into_iter()
-                .map(DeviceDescriptor::from)
-                .collect())
+            Ok(crate::cpal::list_devices()?)
         }
         #[cfg(not(feature = "native-cpal"))]
         {
@@ -367,83 +348,31 @@ impl AudioHost for NativeAudioHost {
 
 /// Callback-side virtual port adapter implementing [`CapturePort`] over [`FrameReader`].
 pub struct VirtualCapturePort {
-    reader: FrameReader,
-    pending: Option<DeviceFrame>,
-    next_position: Option<u64>,
-    domain: ClockDomain,
+    adapter: CapturePortAdapter,
 }
 
 impl VirtualCapturePort {
     /// Wraps a worker-side [`FrameReader`] as a [`CapturePort`].
     pub fn new(reader: FrameReader, domain: ClockDomain) -> Self {
         Self {
-            reader,
-            pending: None,
-            next_position: None,
-            domain,
+            adapter: CapturePortAdapter::new(reader, domain),
         }
     }
 }
 
 impl CapturePort for VirtualCapturePort {
     fn format(&self) -> AudioFormat {
-        self.reader.format()
+        self.adapter.format()
     }
 
     fn read_into(&mut self, output: &mut [f32]) -> AudioResult<Option<CaptureRead>> {
-        let format = self.reader.format();
-        format.frames_in(output.len())?;
-        if output.is_empty() {
-            return Ok(None);
-        }
-        if self.reader.telemetry().snapshot().error_code != 0 {
-            return Err(AudioError::DeviceLost(
-                "virtual capture port reported terminal error".into(),
-            ));
-        }
-        let Some(first) = self.pending.take().or_else(|| self.reader.pop()) else {
-            return Ok(None);
-        };
-        let gap = self
-            .next_position
-            .map(|p| first.sample_position.saturating_sub(p))
-            .unwrap_or(0);
-        let channels = usize::from(format.channels());
-        output[..channels].copy_from_slice(&first.samples[..channels]);
-        let mut frames = 1_u64;
-        let mut next = first.sample_position.wrapping_add(1);
-        for destination in output[channels..].chunks_exact_mut(channels) {
-            let Some(frame) = self.reader.pop() else {
-                break;
-            };
-            if frame.sample_position != next || frame.flags.discontinuity {
-                self.pending = Some(frame);
-                break;
-            }
-            destination.copy_from_slice(&frame.samples[..channels]);
-            frames += 1;
-            next = next.wrapping_add(1);
-        }
-        self.next_position = Some(next);
-        Ok(Some(CaptureRead {
-            frames: SampleFrames::new(frames),
-            gap_before: SampleFrames::new(gap),
-            timestamp: ClockTimestamp {
-                domain: self.domain,
-                sample_position: first.sample_position,
-                monotonic_ns: first.host_handoff_ns,
-                quality: if first.host_handoff_ns.is_some() {
-                    TimestampQuality::Estimated
-                } else {
-                    TimestampQuality::Unavailable
-                },
-                uncertainty_ns: None,
-            },
-        }))
+        self.adapter.read_into(output, || {
+            "virtual capture port reported terminal error".into()
+        })
     }
 
     fn stop(&mut self) -> AudioResult<()> {
-        self.reader.telemetry().stop();
+        self.adapter.telemetry().stop();
         Ok(())
     }
 }

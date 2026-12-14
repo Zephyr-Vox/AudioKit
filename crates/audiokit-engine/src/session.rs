@@ -101,12 +101,13 @@ pub struct VoiceSessionCore {
     desktop_capture: Option<CaptureGraph>,
     desktop_seq: u16,
     desktop_input_gain: SourceGainSmoother,
-    desktop_audio_detected: bool,
     desktop_scratch: Vec<f32>,
 
     receive: ReceiveGraph,
     remote_gains: BTreeMap<SourceKey, RemoteGainState>,
     cue_mixer: CueMixer,
+    cue_source_registered: bool,
+    cue_tail_blocks: u8,
     cue_scratch: Vec<f32>,
     render_metrics: RenderMetrics,
 
@@ -132,8 +133,7 @@ impl VoiceSessionCore {
         let aec_reference_format = AudioFormat::new(CODEC_SAMPLE_RATE_HZ, ChannelLayout::Stereo)?;
         let mic_frontend = build_mic_frontend(mic_input_format, aec_reference_format, &settings)?;
         let (mic_encoder, mic_packet_samples) = build_mic_encoder(&settings)?;
-        let mut receive = build_receive_graph(playback_format, &settings)?;
-        register_cue_source(&mut receive, playback_format)?;
+        let receive = build_receive_graph(playback_format, &settings)?;
 
         let ref_mapped_fmt =
             AudioFormat::new(playback_format.sample_rate_hz(), ChannelLayout::Stereo)?;
@@ -173,11 +173,12 @@ impl VoiceSessionCore {
             desktop_capture: None,
             desktop_seq: 0,
             desktop_input_gain: SourceGainSmoother::default(),
-            desktop_audio_detected: false,
             desktop_scratch: Vec::with_capacity(9600),
             receive,
             remote_gains: BTreeMap::new(),
             cue_mixer: CueMixer::new(playback_format),
+            cue_source_registered: false,
+            cue_tail_blocks: 0,
             cue_scratch: Vec::with_capacity(1920),
             render_metrics: RenderMetrics::default(),
             ref_resampler,
@@ -237,8 +238,7 @@ impl VoiceSessionCore {
         };
 
         if format != self.playback_format {
-            let mut receive = build_receive_graph(format, &self.settings)?;
-            register_cue_source(&mut receive, format)?;
+            let receive = build_receive_graph(format, &self.settings)?;
             let ref_mapped_fmt = AudioFormat::new(format.sample_rate_hz(), ChannelLayout::Stereo)?;
             let ref_resampler = ContinuousResampler::new(
                 ref_mapped_fmt,
@@ -250,6 +250,8 @@ impl VoiceSessionCore {
             self.ref_resampler = ref_resampler;
             self.playback_format = format;
             self.cue_mixer = CueMixer::new(format);
+            self.cue_source_registered = false;
+            self.cue_tail_blocks = 0;
         }
 
         if let Some(frontend) = new_mic_frontend {
@@ -265,7 +267,6 @@ impl VoiceSessionCore {
         self.desktop_input_format = Some(input_format);
         self.desktop_capture = Some(graph);
         self.desktop_input_gain = SourceGainSmoother::default();
-        self.desktop_audio_detected = false;
         Ok(())
     }
 
@@ -275,7 +276,6 @@ impl VoiceSessionCore {
             return Ok(Vec::new());
         };
         self.desktop_input_format = None;
-        self.desktop_audio_detected = false;
         let mut out = Vec::new();
         for pkt in graph.finish()? {
             let seq = self.desktop_seq;
@@ -660,23 +660,12 @@ impl VoiceSessionCore {
         };
         self.desktop_scratch.clear();
         self.desktop_scratch.extend_from_slice(native_pcm);
-        // Hold desktop capture gain at 0 until the first non-silent audio arrives (> -60 dBFS,
-        // above Windows 11 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK's ~31 ms ±1 LSB attach silence)
-        // so the initial session-attach step fades in smoothly over 20 ms without clicking.
-        if !self.desktop_audio_detected && self.desktop_scratch.iter().any(|s| s.abs() > 1.0e-3) {
-            self.desktop_audio_detected = true;
-        }
-        let target_gain = if self.desktop_audio_detected {
-            self.settings.desktop_capture_gain
-        } else {
-            0.0
-        };
         self.desktop_input_gain
             .apply_interleaved(
                 &mut self.desktop_scratch,
                 input_fmt.channels(),
                 input_fmt.sample_rate_hz(),
-                target_gain,
+                self.settings.desktop_capture_gain,
                 MixConfig {
                     fade_ms: GAIN_FADE_MS,
                 },
@@ -783,6 +772,10 @@ impl VoiceSessionCore {
     pub fn render_block(&mut self, output: &mut [f32], now_ns: u64) -> Result<(), EngineError> {
         let started = Instant::now();
         if self.cue_mixer.has_active_cues() {
+            if !self.cue_source_registered {
+                register_cue_source(&mut self.receive, self.playback_format)?;
+                self.cue_source_registered = true;
+            }
             if self.cue_scratch.len() != output.len() {
                 self.cue_scratch.resize(output.len(), 0.0);
             }
@@ -793,6 +786,23 @@ impl VoiceSessionCore {
                 let _ = self
                     .receive
                     .push_local_pcm(cue_source_key(), CUE_EPOCH, &self.cue_scratch);
+                // Keep the local cue bus alive for 2 trailing blocks (~20 ms) after the final cue
+                // sample so the source/master limiter lookahead drains cleanly without truncation.
+                self.cue_tail_blocks = 2;
+            }
+        } else if self.cue_source_registered {
+            if self.cue_tail_blocks > 0 {
+                if self.cue_scratch.len() != output.len() {
+                    self.cue_scratch.resize(output.len(), 0.0);
+                }
+                self.cue_scratch.fill(0.0);
+                let _ = self
+                    .receive
+                    .push_local_pcm(cue_source_key(), CUE_EPOCH, &self.cue_scratch);
+                self.cue_tail_blocks -= 1;
+            } else {
+                self.receive.remove_local_pcm_source(cue_source_key());
+                self.cue_source_registered = false;
             }
         }
         self.receive
@@ -857,16 +867,6 @@ impl VoiceSessionCore {
             if self.receive.track_epoch(key).is_some() {
                 let effective = self.effective_remote_gain(state);
                 let _ = self.receive.set_gain(key, effective);
-            }
-        }
-        // Also update registered tracks that still use default gain (not explicitly in `remote_gains`).
-        for src in &self.render_metrics.sources {
-            if src.key != cue_source_key()
-                && !self.remote_gains.contains_key(&src.key)
-                && self.receive.track_epoch(src.key).is_some()
-            {
-                let effective = self.effective_remote_gain(RemoteGainState::default());
-                let _ = self.receive.set_gain(src.key, effective);
             }
         }
     }

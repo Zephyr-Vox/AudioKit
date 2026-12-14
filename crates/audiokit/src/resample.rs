@@ -28,13 +28,6 @@ pub struct ResamplerConfig {
     pub quality: ResamplerQuality,
     /// Maximum resampler filter group delay, in milliseconds, for a device stream.
     pub max_delay_ms: u16,
-    /// Maximum playback queue drift correction, in parts per million; zero disables correction.
-    #[serde(default = "default_max_clock_drift_correction_ppm")]
-    pub max_clock_drift_correction_ppm: u16,
-}
-
-const fn default_max_clock_drift_correction_ppm() -> u16 {
-    500
 }
 
 impl Default for ResamplerConfig {
@@ -42,7 +35,6 @@ impl Default for ResamplerConfig {
         Self {
             quality: ResamplerQuality::Balanced,
             max_delay_ms: 12,
-            max_clock_drift_correction_ppm: 500,
         }
     }
 }
@@ -52,9 +44,6 @@ impl ResamplerConfig {
     pub fn validate(self) -> Result<Self, ResamplerConfigError> {
         if !(1..=20).contains(&self.max_delay_ms) {
             return Err(ResamplerConfigError::DelayOutOfRange);
-        }
-        if self.max_clock_drift_correction_ppm > 1_000 {
-            return Err(ResamplerConfigError::DriftCorrectionOutOfRange);
         }
         Ok(self)
     }
@@ -66,9 +55,6 @@ pub enum ResamplerConfigError {
     /// The permitted filter delay is outside the supported range.
     #[error("resampler max_delay_ms must be between 1 and 20")]
     DelayOutOfRange,
-    /// The maximum clock drift correction exceeds the supported range.
-    #[error("resampler max_clock_drift_correction_ppm must be 0..=1000")]
-    DriftCorrectionOutOfRange,
 }
 
 /// Stateful, fixed-duration PCM sample-rate converter.
@@ -82,7 +68,6 @@ pub struct PcmResampler {
     output_format: PcmFormat,
     resampler: Option<ResamplerEngine>,
     config: ResamplerConfig,
-    input_buffer: Vec<f32>,
     output_buffer: Vec<f32>,
     output_delay_frames: usize,
 }
@@ -164,7 +149,6 @@ impl PcmResampler {
                 output_format,
                 resampler: None,
                 config,
-                input_buffer: Vec::new(),
                 output_buffer: Vec::new(),
                 output_delay_frames: 0,
             });
@@ -237,38 +221,15 @@ impl PcmResampler {
                 output_format.sample_rate
             )));
         }
-        let input_buffer = vec![0.0; input_format.interleaved_samples()];
         let output_buffer = vec![0.0; resampler.output_frames_max() * channels];
         Ok(Self {
             input_format,
             output_format,
             resampler: Some(resampler),
             config,
-            input_buffer,
             output_buffer,
             output_delay_frames,
         })
-    }
-
-    /// Converts one complete interleaved PCM packet and preserves converter history.
-    pub fn process_i16(&mut self, input: &[i16]) -> Result<Vec<i16>, MediaError> {
-        if self.resampler.is_none() && input.len() == self.input_format.interleaved_samples() {
-            return Ok(input.to_vec());
-        }
-        let normalized = input
-            .iter()
-            .map(|s| f32::from(*s) / 32_768.0)
-            .collect::<Vec<_>>();
-        let floating = self.process_f32(&normalized)?;
-        let output = floating
-            .into_iter()
-            .map(|sample| {
-                (sample * 32_768.0)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-            })
-            .collect::<Vec<_>>();
-        Ok(output)
     }
 
     /// Converts one worker block into an internal preallocated buffer and appends to `out`.
@@ -299,7 +260,6 @@ impl PcmResampler {
         let Some(resampler) = self.resampler.as_mut() else {
             return Ok(input);
         };
-        self.input_buffer.copy_from_slice(input);
         let channels = usize::from(self.input_format.channels);
         let output_frames = resampler.output_frames_next();
         if output_frames.saturating_mul(channels) > self.output_buffer.len() {
@@ -309,14 +269,12 @@ impl PcmResampler {
             )));
         }
         let (_, written_frames) = {
-            let input = InterleavedSlice::new(
-                &self.input_buffer,
-                channels,
-                self.input_format.frame_samples,
-            )
-            .map_err(|error| {
-                MediaError::Processing(format!("invalid resampler input adapter: {error}"))
-            })?;
+            let input_adapter =
+                InterleavedSlice::new(input, channels, self.input_format.frame_samples).map_err(
+                    |error| {
+                        MediaError::Processing(format!("invalid resampler input adapter: {error}"))
+                    },
+                )?;
             let mut output = InterleavedSlice::new_mut(
                 &mut self.output_buffer[..output_frames * channels],
                 channels,
@@ -326,7 +284,7 @@ impl PcmResampler {
                 MediaError::Processing(format!("invalid resampler output adapter: {error}"))
             })?;
             resampler
-                .process_into_buffer(&input, &mut output)
+                .process_into_buffer(&input_adapter, &mut output)
                 .map_err(|error| {
                     MediaError::Processing(format!("sample-rate conversion failed: {error}"))
                 })?
@@ -367,80 +325,14 @@ impl PcmResampler {
     }
 }
 
-/// Smooths tiny sample-clock mismatches using queue-watermark feedback.
+/// Variable-length device-rate PCM clock-drift correction using linked-channel sample slip.
 ///
 /// The ratio is updated once per media block. Rubato's slip resampler spreads an occasional
 /// one-sample insertion or removal over a crossfade, avoiding a hard discontinuity while keeping
 /// the correction bounded to the clock-drift range rather than changing the nominal stream rate.
-/// Queue-watermark controller shared by native and future platform playback backends.
-pub struct QueueDriftController {
-    controller: crate::clock::QueueClockController,
-    sample_rate_hz: u32,
-    frame_samples: usize,
-    channels: f64,
-}
-
-impl QueueDriftController {
-    /// Creates a controller with a target queue watermark in interleaved samples.
-    pub fn new(
-        format: PcmFormat,
-        target_samples: usize,
-        max_correction_ppm: u16,
-    ) -> Result<Self, MediaError> {
-        let format = format
-            .validate()
-            .map_err(|err| MediaError::InvalidFrame(err.to_string()))?;
-        if target_samples == 0 || max_correction_ppm > 1_000 {
-            return Err(MediaError::InvalidFrame(
-                "invalid queue drift controller format, target, or correction limit".to_owned(),
-            ));
-        }
-        let channels = f64::from(format.channels);
-        let target_ms = target_samples as f64 / channels * 1000.0 / f64::from(format.sample_rate);
-        Ok(Self {
-            controller: crate::clock::QueueClockController::new(crate::clock::QueueClockConfig {
-                target_ms,
-                max_ppm: max_correction_ppm,
-                ..Default::default()
-            })?,
-            sample_rate_hz: format.sample_rate,
-            frame_samples: format.frame_samples,
-            channels,
-        })
-    }
-
-    /// Returns positive ppm when the projected post-enqueue queue is below its target.
-    pub fn correction_ppm(&mut self, projected_samples: usize) -> (i32, bool) {
-        let block_ms = self.frame_samples as f64 * 1000.0 / f64::from(self.sample_rate_hz);
-        let queue_ms =
-            projected_samples as f64 / self.channels * 1000.0 / f64::from(self.sample_rate_hz);
-        // Huge backlog bursts above the recovery band reset instead of driving a clock correction,
-        // while an empty/low queue below target_ms always drives positive catch-up.
-        let target_ms = self.controller.config().target_ms;
-        let overflow_limit_ms = target_ms + (target_ms * 2.0).max(100.0);
-        if !queue_ms.is_finite() || queue_ms > 10_000.0 || queue_ms > overflow_limit_ms {
-            self.controller.reset();
-            return (0, false);
-        }
-        let update = self
-            .controller
-            .update(queue_ms, block_ms, crate::clock::QueueClockState::Running)
-            .unwrap_or_default();
-        (update.correction_ppm, update.saturated)
-    }
-
-    /// Clears the filtered watermark on startup, rebuffering, overflow or epoch changes.
-    pub fn reset(&mut self) {
-        self.controller.reset();
-    }
-}
-
-/// Variable-length device-rate PCM correction driven by a [`QueueDriftController`].
-/// Applies queue-controller clock corrections to fixed-size blocks without hard sample cuts.
 pub struct PcmClockDriftCorrector {
     format: PcmFormat,
     resampler: Slip<f32>,
-    input_buffer: Vec<f32>,
     output_buffer: Vec<f32>,
     max_correction_ppm: u16,
 }
@@ -450,7 +342,7 @@ impl PcmClockDriftCorrector {
     pub fn new(format: PcmFormat, max_correction_ppm: u16) -> Result<Self, MediaError> {
         let format = format.validate()?;
         if max_correction_ppm > 1_000 {
-            return Err(MediaError::InvalidFrame(
+            return Err(MediaError::InvalidConfig(
                 "maximum clock drift correction must be 0..=1000 ppm".to_owned(),
             ));
         }
@@ -462,38 +354,15 @@ impl PcmClockDriftCorrector {
         .map_err(|error| {
             MediaError::Processing(format!("clock drift corrector setup failed: {error}"))
         })?;
-        let input_buffer = vec![0.0; format.interleaved_samples()];
         let output_buffer = vec![0.0; resampler.output_frames_max() * usize::from(format.channels)];
         Ok(Self {
             format,
             resampler,
-            input_buffer,
             output_buffer,
             max_correction_ppm,
         })
     }
 
-    /// Applies the bounded ratio and returns one input block's variable-length output.
-    /// Corrects one interleaved block and returns a variable-length output block.
-    pub fn process_i16(
-        &mut self,
-        input: &[i16],
-        requested_correction_ppm: i32,
-    ) -> Result<Vec<i16>, MediaError> {
-        let input = input
-            .iter()
-            .map(|s| f32::from(*s) / 32768.0)
-            .collect::<Vec<_>>();
-        Ok(self
-            .process_f32(&input, requested_correction_ppm)?
-            .into_iter()
-            .map(|s| {
-                (s * 32768.0)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-            })
-            .collect())
-    }
     /// Applies bounded linked-channel Slip to one f32 quantum and borrows the preallocated output
     /// slice without any heap allocation.
     pub fn process_f32_ref(
@@ -521,22 +390,28 @@ impl PcmClockDriftCorrector {
                 MediaError::Processing(format!("clock drift ratio update failed: {error}"))
             })?;
 
-        self.input_buffer.copy_from_slice(input);
         let channels = usize::from(self.format.channels);
-        let input = InterleavedSlice::new(&self.input_buffer, channels, self.format.frame_samples)
+        let input_adapter = InterleavedSlice::new(input, channels, self.format.frame_samples)
             .map_err(|error| {
                 MediaError::Processing(format!("invalid clock drift input: {error}"))
             })?;
         let output_frames = self.resampler.output_frames_next();
+        let required_samples = output_frames.saturating_mul(channels);
+        if required_samples > self.output_buffer.len() {
+            return Err(MediaError::Processing(format!(
+                "clock drift corrector produced {output_frames} frames exceeding capacity {}",
+                self.output_buffer.len() / channels
+            )));
+        }
         let mut output = InterleavedSlice::new_mut(
-            &mut self.output_buffer[..output_frames * channels],
+            &mut self.output_buffer[..required_samples],
             channels,
             output_frames,
         )
         .map_err(|error| MediaError::Processing(format!("invalid clock drift output: {error}")))?;
         let (_, written_frames) = self
             .resampler
-            .process_into_buffer(&input, &mut output, None)
+            .process_into_buffer(&input_adapter, &mut output, None)
             .map_err(|error| {
                 MediaError::Processing(format!("clock drift correction failed: {error}"))
             })?;
@@ -546,18 +421,6 @@ impl PcmClockDriftCorrector {
             )));
         }
         Ok(&self.output_buffer[..written_frames * channels])
-    }
-
-    /// Applies bounded linked-channel Slip to one f32 quantum without clipping/quantization.
-    /// Variable output length is retained by the downstream source FIFO; worker-only allocation.
-    pub fn process_f32(
-        &mut self,
-        input: &[f32],
-        requested_correction_ppm: i32,
-    ) -> Result<Vec<f32>, MediaError> {
-        Ok(self
-            .process_f32_ref(input, requested_correction_ppm)?
-            .to_vec())
     }
 }
 
@@ -572,107 +435,16 @@ mod tests {
     }
 
     #[test]
-    fn queue_drift_controller_converges_for_fast_and_slow_device_clocks() {
-        let format = format(48_000, 1);
-        let target_samples = format.interleaved_samples() * 4 + format.interleaved_samples() / 2;
-        for device_drift_ppm in [-150_i32, 150_i32] {
-            let mut controller = QueueDriftController::new(format, target_samples, 500).unwrap();
-            let block_samples = format.interleaved_samples() as f64;
-            let mut queue_samples = target_samples as f64 - block_samples;
-            let mut correction_ppm = 0;
-            for _ in 0..6_000 {
-                let projected_samples = queue_samples + block_samples;
-                (correction_ppm, _) = controller.correction_ppm(projected_samples.round() as usize);
-                let produced = f64::from(format.frame_samples as u32)
-                    * (1.0 + f64::from(correction_ppm) / 1_000_000.0);
-                let consumed = f64::from(format.frame_samples as u32)
-                    * (1.0 + f64::from(device_drift_ppm) / 1_000_000.0);
-                queue_samples += produced - consumed;
-            }
-            assert!(
-                (correction_ppm - device_drift_ppm).abs() <= 8,
-                "device drift={device_drift_ppm} ppm, applied={correction_ppm} ppm"
-            );
-            assert!(
-                (queue_samples + block_samples - target_samples as f64).abs() < 500.0,
-                "projected queue drifted to {} samples from target {target_samples}",
-                queue_samples + block_samples
-            );
-        }
-    }
-
-    #[test]
-    fn queue_feedback_and_sample_slip_keep_a_bounded_queue_for_fast_and_slow_clocks() {
-        let format = format(48_000, 1);
-        let block_samples = format.interleaved_samples();
-        let target_samples = block_samples * 4 + block_samples / 2;
-        let capacity_samples = block_samples * 16;
-        let silence = vec![0; block_samples];
-
-        for device_drift_ppm in [-150_i32, 150_i32] {
-            let mut controller = QueueDriftController::new(format, target_samples, 500).unwrap();
-            let mut corrector = PcmClockDriftCorrector::new(format, 500).unwrap();
-            let mut queued_samples = (target_samples - block_samples) as f64;
-            let mut correction_ppm = 0;
-            for _ in 0..6_000 {
-                let projected_samples = queued_samples + block_samples as f64;
-                (correction_ppm, _) = controller.correction_ppm(projected_samples.round() as usize);
-                let output = corrector.process_i16(&silence, correction_ppm).unwrap();
-                let consumed_samples =
-                    block_samples as f64 * (1.0 + f64::from(device_drift_ppm) / 1_000_000.0);
-                queued_samples += output.len() as f64 - consumed_samples;
-                assert!(queued_samples >= 0.0);
-                assert!(queued_samples < capacity_samples as f64);
-            }
-
-            assert!(
-                (correction_ppm - device_drift_ppm).abs() <= 8,
-                "device drift={device_drift_ppm} ppm, applied={correction_ppm} ppm"
-            );
-            assert!((queued_samples + block_samples as f64 - target_samples as f64).abs() < 500.0);
-        }
-    }
-
-    #[test]
-    fn queue_drift_controller_reports_when_the_configured_limit_is_insufficient() {
-        let format = format(48_000, 1);
-        let mut controller = QueueDriftController::new(format, 1_000, 100).unwrap();
-        let mut correction = 0;
-        let mut saturated = false;
-        for _ in 0..500 {
-            (correction, saturated) = controller.correction_ppm(0);
-        }
-
-        assert_eq!(correction, 100);
-        assert!(saturated);
-    }
-
-    #[test]
-    fn queue_drift_controller_gain_is_independent_of_channel_count() {
-        let mono = format(48_000, 1);
-        let stereo = format(48_000, 2);
-        let mono_target = mono.interleaved_samples() * 4;
-        let stereo_target = stereo.interleaved_samples() * 4;
-        let mut mono_controller = QueueDriftController::new(mono, mono_target, 500).unwrap();
-        let mut stereo_controller = QueueDriftController::new(stereo, stereo_target, 500).unwrap();
-
-        assert_eq!(
-            mono_controller.correction_ppm(mono_target - 200),
-            stereo_controller.correction_ppm(stereo_target - 400)
-        );
-    }
-
-    #[test]
-    fn drift_correction_config_defaults_for_older_json_and_bounds_the_ppm_limit() {
-        let older_config: ResamplerConfig = serde_json::from_value(serde_json::json!({
+    fn resampler_config_validates_delay_bounds() {
+        let parsed: ResamplerConfig = serde_json::from_value(serde_json::json!({
             "quality": "balanced",
             "max_delay_ms": 12
         }))
         .unwrap();
-        assert_eq!(older_config, ResamplerConfig::default());
+        assert_eq!(parsed, ResamplerConfig::default());
         assert!(
             ResamplerConfig {
-                max_clock_drift_correction_ppm: 1_001,
+                max_delay_ms: 0,
                 ..ResamplerConfig::default()
             }
             .validate()
@@ -680,11 +452,11 @@ mod tests {
         );
         assert!(
             ResamplerConfig {
-                max_clock_drift_correction_ppm: 0,
+                max_delay_ms: 21,
                 ..ResamplerConfig::default()
             }
             .validate()
-            .is_ok()
+            .is_err()
         );
     }
 
@@ -694,16 +466,18 @@ mod tests {
         let mut corrector = PcmClockDriftCorrector::new(pcm_format, 500).unwrap();
         let mut input = Vec::with_capacity(pcm_format.interleaved_samples());
         for frame in 0..pcm_format.frame_samples {
-            let sample = (12_000.0_f64
-                * (std::f64::consts::TAU * 997.0 * frame as f64 / 48_000.0).sin())
-                as i16;
+            let sample =
+                (0.35_f64 * (std::f64::consts::TAU * 997.0 * frame as f64 / 48_000.0).sin()) as f32;
             input.extend([sample, sample]);
         }
-        assert_eq!(corrector.process_i16(&input, 0).unwrap(), input);
+        assert_eq!(
+            corrector.process_f32_ref(&input, 0).unwrap(),
+            input.as_slice()
+        );
 
         let mut output_frames = 0;
         for _ in 0..250 {
-            let output = corrector.process_i16(&input, 500).unwrap();
+            let output = corrector.process_f32_ref(&input, 500).unwrap();
             assert_eq!(output.len() % 2, 0);
             assert!(
                 output
@@ -712,7 +486,7 @@ mod tests {
                     .iter()
                     .all(|frame| frame[0] == frame[1])
             );
-            assert!(output.iter().all(|sample| sample.unsigned_abs() <= 12_000));
+            assert!(output.iter().all(|sample| sample.abs() <= 0.36));
             output_frames += output.len() / 2;
         }
         assert!(
@@ -723,7 +497,7 @@ mod tests {
         let mut slow_clock = PcmClockDriftCorrector::new(pcm_format, 500).unwrap();
         let mut slow_output_frames = 0;
         for _ in 0..250 {
-            slow_output_frames += slow_clock.process_i16(&input, -500).unwrap().len() / 2;
+            slow_output_frames += slow_clock.process_f32_ref(&input, -500).unwrap().len() / 2;
         }
         assert!(
             (pcm_format.frame_samples * 250 - 130..=pcm_format.frame_samples * 250 - 110)
@@ -746,11 +520,11 @@ mod tests {
                                 * 440.0
                                 * (packet * input_format.frame_samples + frame) as f64
                                 / f64::from(input_rate);
-                            let sample = (phase.sin() * 12_000.0).round() as i16;
+                            let sample = (phase.sin() * 0.366) as f32;
                             std::iter::repeat_n(sample, usize::from(channels))
                         })
                         .collect::<Vec<_>>();
-                    let converted = converter.process_i16(&samples).unwrap();
+                    let converted = converter.process_f32(&samples).unwrap();
                     assert_eq!(converted.len(), output_format.interleaved_samples());
                     if channels == 2 {
                         assert!(
@@ -771,7 +545,7 @@ mod tests {
                     .sum::<f64>()
                     / steady.len() as f64)
                     .sqrt();
-                assert!((7_500.0..=9_500.0).contains(&rms));
+                assert!((0.22..=0.30).contains(&rms));
                 assert!(converter.output_delay_frames() > 0);
             }
         }
@@ -788,11 +562,11 @@ mod tests {
             let samples = (0..input_format.frame_samples)
                 .map(|frame| {
                     let position = packet * input_format.frame_samples + frame;
-                    (0.5 * (std::f64::consts::TAU * 23_900.0 * position as f64 / 48_000.0).sin()
-                        * 32_768.0) as i16
+                    (0.5 * (std::f64::consts::TAU * 23_900.0 * position as f64 / 48_000.0).sin())
+                        as f32
                 })
                 .collect::<Vec<_>>();
-            output.extend(converter.process_i16(&samples).unwrap());
+            converter.process_f32_into(&samples, &mut output).unwrap();
         }
 
         let steady =
@@ -803,7 +577,7 @@ mod tests {
             .sum::<f64>()
             / steady.len() as f64)
             .sqrt();
-        assert!(rms < 80.0, "aliased RMS was {rms}");
+        assert!(rms < 0.0025, "aliased RMS was {rms}");
     }
 
     #[test]
@@ -825,17 +599,17 @@ mod tests {
             let input = (0..input_format.frame_samples)
                 .flat_map(|frame| {
                     let position = packet * input_format.frame_samples + frame;
-                    let sample = (12_000.0
+                    let sample = (0.366
                         * (std::f64::consts::TAU * 997.0 * position as f64
                             / f64::from(input_format.sample_rate))
-                        .sin()) as i16;
+                        .sin()) as f32;
                     [sample, sample]
                 })
                 .collect::<Vec<_>>();
-            let converted = converter.process_i16(&input).unwrap();
+            let converted = converter.process_f32(&input).unwrap();
             let overdriven = converted
                 .into_iter()
-                .map(|sample| f32::from(sample) / 32_768.0 * 3.5)
+                .map(|sample| sample * 3.5)
                 .collect::<Vec<_>>();
             let (limited, metrics) = limiter.process_interleaved(&overdriven).unwrap();
             rendered.extend(limited);
@@ -875,10 +649,10 @@ mod tests {
         let pcm_format = format(48_000, 2);
         let mut converter = PcmResampler::new(pcm_format, pcm_format).unwrap();
         let samples = (0..pcm_format.interleaved_samples())
-            .map(|index| (index as i16).wrapping_mul(37))
+            .map(|index| ((index as i16).wrapping_mul(37)) as f32 / 32_768.0)
             .collect::<Vec<_>>();
 
-        assert_eq!(converter.process_i16(&samples).unwrap(), samples);
+        assert_eq!(converter.process_f32(&samples).unwrap(), samples);
         assert_eq!(converter.output_delay_frames(), 0);
     }
 
@@ -893,9 +667,9 @@ mod tests {
             };
             let mut converter =
                 PcmResampler::new_with_config(input_format, output_format, config).unwrap();
-            let silence = vec![0; input_format.interleaved_samples()];
+            let silence = vec![0.0_f32; input_format.interleaved_samples()];
             for _ in 0..8 {
-                let len = converter.process_i16(&silence).unwrap().len();
+                let len = converter.process_f32(&silence).unwrap().len();
                 assert!(len > 0 && len <= output_format.interleaved_samples());
             }
             let delay_ms =
@@ -909,7 +683,6 @@ mod tests {
         let config = ResamplerConfig {
             quality: ResamplerQuality::HighQuality,
             max_delay_ms: 1,
-            ..ResamplerConfig::default()
         };
         let error =
             match PcmResampler::new_with_config(format(44_100, 1), format(48_000, 1), config) {
@@ -937,16 +710,16 @@ mod tests {
             let mut input = Vec::new();
             let mut output = Vec::new();
             for frame_index in 0..32 * input_format.frame_samples {
-                let sample = (12_000.0_f64
+                let sample = (0.366_f64
                     * (std::f64::consts::TAU * tone_hz * frame_index as f64 / 48_000.0_f64).sin())
-                    as i16;
+                    as f32;
                 input.push(sample);
                 if input.len() == input_format.frame_samples {
-                    output.extend(converter.process_i16(&input).unwrap());
+                    converter.process_f32_into(&input, &mut output).unwrap();
                     input.clear();
                 }
             }
-            let steady = &output_format.frame_samples * 4;
+            let steady = output_format.frame_samples * 4;
             let samples = &output[steady..output.len() - output_format.frame_samples];
             (samples
                 .iter()
@@ -963,11 +736,11 @@ mod tests {
 
         assert!((high_quality_passband / balanced_passband - 1.0).abs() < 0.01);
         assert!(
-            high_quality_nyquist < 10.0,
+            high_quality_nyquist < 0.0005,
             "nyquist alias RMS was {high_quality_nyquist}"
         );
         assert!(
-            high_quality_stopband < 1.0,
+            high_quality_stopband < 0.0001,
             "stopband RMS was {high_quality_stopband}"
         );
     }

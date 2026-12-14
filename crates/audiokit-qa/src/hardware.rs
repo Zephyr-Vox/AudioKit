@@ -512,6 +512,8 @@ pub fn run_process_loopback_probe(
         let mut timestamp_error_frames = 0_u64;
         let mut seq = 0_u16;
         let mut now_ns = 0_u64;
+        let mut captured_frames = 0_u64;
+        let mut rendered_frames = 0_u64;
         let deadline = Instant::now() + Duration::from_secs(config.duration_secs);
 
         while Instant::now() < deadline {
@@ -533,6 +535,7 @@ pub fn run_process_loopback_probe(
                 raw_pcm.extend_from_slice(&frame.samples[..2]);
             }
             if !block.is_empty() {
+                captured_frames += (block.len() / 2) as u64;
                 for pkt in capture_graph.push_native(&block)? {
                     receive.push_packet(EncodedPacket {
                         source: key,
@@ -544,9 +547,12 @@ pub fn run_process_loopback_probe(
                     })?;
                     seq = seq.wrapping_add(1);
                 }
-                let _ = receive.render_into(&mut render_buf, now_ns)?;
-                roundtrip_pcm.extend_from_slice(&render_buf);
-                now_ns += 10_000_000;
+                while captured_frames.saturating_sub(rendered_frames) >= 480 {
+                    let _ = receive.render_into(&mut render_buf, now_ns)?;
+                    roundtrip_pcm.extend_from_slice(&render_buf);
+                    rendered_frames += 480;
+                    now_ns += 10_000_000;
+                }
             } else {
                 std::thread::sleep(Duration::from_millis(2));
             }

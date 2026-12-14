@@ -23,8 +23,8 @@ pub mod spsc;
 pub mod stream_resample;
 
 pub use block::{
-    AudioBlock, BlockContext, ClockDomain, ClockTimestamp, SourceId, SourceKey, StreamEpoch,
-    StreamId, StreamKind, TimestampQuality,
+    ClockDomain, ClockTimestamp, SourceId, SourceKey, StreamEpoch, StreamId, StreamKind,
+    TimestampQuality,
 };
 pub use error::{AudioError, AudioResult};
 pub use format::{AudioFormat, ChannelLayout, PacketDuration, SampleFrames};

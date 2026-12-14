@@ -67,44 +67,6 @@ impl LimiterConfig {
     }
 }
 
-/// User-adjustable input ceiling for each speaker/stream before the mix bus.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SourceLimiterConfig {
-    /// Linear source ceiling relative to full scale in dBFS.
-    pub ceiling_dbfs: f32,
-}
-
-impl Default for SourceLimiterConfig {
-    fn default() -> Self {
-        Self { ceiling_dbfs: -3.0 }
-    }
-}
-
-impl SourceLimiterConfig {
-    /// Checks the per-source ceiling before it is applied to a playback graph.
-    pub fn validate(self) -> Result<Self, SourceLimiterConfigError> {
-        if !self.ceiling_dbfs.is_finite() {
-            return Err(SourceLimiterConfigError::NotFinite);
-        }
-        if !(-18.0..=-1.0).contains(&self.ceiling_dbfs) {
-            return Err(SourceLimiterConfigError::OutOfRange);
-        }
-        Ok(self)
-    }
-}
-
-/// Invalid per-source limiter parameters.
-#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
-pub enum SourceLimiterConfigError {
-    /// The ceiling is NaN or infinite.
-    #[error("source limiter ceiling must be finite")]
-    NotFinite,
-    /// The ceiling is outside its supported range.
-    #[error("source limiter ceiling_dbfs must be -18..=-1")]
-    OutOfRange,
-}
-
 /// Invalid master limiter parameters.
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 pub enum LimiterConfigError {
@@ -453,22 +415,6 @@ impl MasterLimiter {
             }
         }
         self.cursor_frame = cursor;
-    }
-
-    /// Processes one interleaved block into a caller-provided output buffer without allocation.
-    pub fn process_interleaved_into(
-        &mut self,
-        input: &[f32],
-        output: &mut [f32],
-    ) -> Result<LimiterFrameMetrics, LimiterError> {
-        if !input.len().is_multiple_of(self.channels) || output.len() != input.len() {
-            return Err(LimiterError::IncompleteFrame);
-        }
-        if input.iter().any(|sample| !sample.is_finite()) {
-            return Err(LimiterError::NonFiniteSample);
-        }
-        output.copy_from_slice(input);
-        self.process_interleaved_in_place(output)
     }
 
     /// Processes one interleaved block and returns an equally sized delayed block.

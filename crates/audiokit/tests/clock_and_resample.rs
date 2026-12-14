@@ -1,63 +1,8 @@
-//! Virtual-clock and continuous-stream sample-accounting regression checks.
+//! Continuous-stream sample-accounting regression checks.
 #![cfg(feature = "resampling")]
-use audiokit::clock::*;
 use audiokit::resample::{ResamplerConfig, ResamplerQuality};
 use audiokit::stream_resample::ContinuousResampler;
 use audiokit::{AudioFormat, ChannelLayout};
-
-#[test]
-fn ten_minute_clock_convergence_is_rate_and_callback_size_independent() {
-    for rate in [44_100_u32, 48_000, 96_000] {
-        for block in [128_usize, 480, 1024] {
-            for drift in [-150.0, 150.0] {
-                let dt_ms = block as f64 * 1000.0 / f64::from(rate);
-                let cfg = QueueClockConfig::default();
-                let mut controller = QueueClockController::new(cfg).unwrap();
-                let mut queue_ms = cfg.target_ms;
-                let mut ppm = 0;
-                for _ in 0..(600_000.0 / dt_ms).ceil() as usize {
-                    let update = controller
-                        .update(queue_ms, dt_ms, QueueClockState::Running)
-                        .unwrap();
-                    ppm = update.correction_ppm;
-                    assert!(ppm.abs() <= 500);
-                    queue_ms += dt_ms * (f64::from(ppm) - drift) / 1_000_000.0;
-                    assert!((50.0..=130.0).contains(&queue_ms));
-                }
-                assert!(
-                    (f64::from(ppm) - drift).abs() <= 2.0,
-                    "rate={rate}, block={block}, applied={ppm}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn recovery_freezes_clock_and_rejects_invalid_measurements() {
-    let mut c = QueueClockController::new(QueueClockConfig::default()).unwrap();
-    for _ in 0..100 {
-        c.update(10.0, 20.0, QueueClockState::Running).unwrap();
-    }
-    assert!(
-        c.update(10.0, 20.0, QueueClockState::Running)
-            .unwrap()
-            .saturated
-    );
-    assert!(c.update(f64::NAN, 20.0, QueueClockState::Running).is_err());
-    assert_eq!(
-        c.update(500.0, 20.0, QueueClockState::Recovering)
-            .unwrap()
-            .correction_ppm,
-        0
-    );
-    assert_eq!(
-        c.update(90.0, 20.0, QueueClockState::Running)
-            .unwrap()
-            .correction_ppm,
-        0
-    );
-}
 
 #[test]
 fn continuous_resampling_is_independent_of_ingress_chunking_and_drains_once() {

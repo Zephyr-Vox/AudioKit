@@ -125,10 +125,6 @@ impl ContinuousResampler {
         Ok(output)
     }
 
-    /// Returns `true` when input and output sample rates match (zero-delay passthrough).
-    pub const fn is_passthrough(&self) -> bool {
-        self.input.sample_rate_hz() == self.output.sample_rate_hz()
-    }
     /// Drains filter history exactly once. Keeps ceil(input*ratio)+group-delay output frames.
     /// EOF padding is reported separately; subsequent calls return an empty tail.
     pub fn finish(&mut self) -> AudioResult<Vec<f32>> {

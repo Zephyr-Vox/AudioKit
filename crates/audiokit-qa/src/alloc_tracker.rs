@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 static ALLOCATOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GLOBAL_LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
-static GLOBAL_PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static TL_TRACKING: Cell<bool> = const { Cell::new(false) };
@@ -28,25 +27,9 @@ thread_local! {
 /// and thread-scoped hot-path allocation activity without allocating on its own.
 pub struct TrackingAllocator;
 
-fn update_global_peak(live: isize) {
-    let mut peak = GLOBAL_PEAK_BYTES.load(Ordering::Relaxed);
-    while live > peak {
-        match GLOBAL_PEAK_BYTES.compare_exchange_weak(
-            peak,
-            live,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(observed) => peak = observed,
-        }
-    }
-}
-
 fn record_alloc(bytes: usize) {
     ALLOCATOR_ACTIVE.store(true, Ordering::Relaxed);
-    let live = GLOBAL_LIVE_BYTES.fetch_add(bytes as isize, Ordering::Relaxed) + bytes as isize;
-    update_global_peak(live);
+    GLOBAL_LIVE_BYTES.fetch_add(bytes as isize, Ordering::Relaxed);
     TL_TRACKING.with(|active| {
         if active.get() {
             TL_ALLOC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
@@ -79,8 +62,7 @@ fn record_dealloc(bytes: usize) {
 fn record_realloc(old_bytes: usize, new_bytes: usize) {
     ALLOCATOR_ACTIVE.store(true, Ordering::Relaxed);
     let delta = new_bytes as isize - old_bytes as isize;
-    let live = GLOBAL_LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
-    update_global_peak(live);
+    GLOBAL_LIVE_BYTES.fetch_add(delta, Ordering::Relaxed);
     TL_TRACKING.with(|active| {
         if active.get() {
             TL_REALLOC_COUNT.with(|c| c.set(c.get().saturating_add(1)));
@@ -183,18 +165,6 @@ pub fn is_tracking_allocator_active() -> bool {
 /// Returns the current process-wide net live heap bytes tracked since process startup.
 pub fn global_live_bytes() -> isize {
     GLOBAL_LIVE_BYTES.load(Ordering::Relaxed)
-}
-
-/// Resets the global peak heap watermark to the current live bytes and returns that baseline.
-pub fn reset_global_peak_bytes() -> isize {
-    let live = GLOBAL_LIVE_BYTES.load(Ordering::Relaxed);
-    GLOBAL_PEAK_BYTES.store(live, Ordering::Relaxed);
-    live
-}
-
-/// Returns the highest process-wide live heap watermark observed since the last reset.
-pub fn global_peak_bytes() -> isize {
-    GLOBAL_PEAK_BYTES.load(Ordering::Relaxed)
 }
 
 /// Measures all heap allocations performed on the current thread while executing `f`.

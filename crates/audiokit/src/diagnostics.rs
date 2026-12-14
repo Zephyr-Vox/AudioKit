@@ -215,98 +215,12 @@ impl AudioSignalAnalyzer {
         }
     }
 
-    /// Replaces the threshold and clears boundary history when its value changes.
-    pub fn set_config(&mut self, config: AudioDiagnosticsConfig) {
-        if self.config != config {
-            self.reset_history();
-        }
-        self.config = config;
-    }
-
     /// Clears frame-boundary history, for example after a sequence gap or device restart.
     pub fn reset_history(&mut self) {
         self.previous_samples.fill(None);
         self.true_peak_estimator.reset(self.previous_samples.len());
         self.true_peak_history_stale = false;
         self.previous_sample_rate_hz = None;
-    }
-
-    /// Measures peak, RMS, full-scale samples, and abrupt same-channel transitions.
-    ///
-    /// RMS is computed with an integer square root so the result is stable across
-    /// platforms. This pass performs no allocation unless the channel layout changes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the frame has a zero sample rate/channel count or an
-    /// incomplete interleaved sample group.
-    pub fn observe_i16_frame(
-        &mut self,
-        samples: &[i16],
-        sample_rate_hz: u32,
-        channels: u8,
-    ) -> Result<AudioFrameMetrics, AudioAnalysisError> {
-        let channel_count = usize::from(channels);
-        if sample_rate_hz == 0 || channel_count == 0 {
-            return Err(AudioAnalysisError::InvalidFormat);
-        }
-        if !samples.len().is_multiple_of(channel_count) {
-            return Err(AudioAnalysisError::IncompleteInterleavedFrame);
-        }
-        self.prepare_layout(sample_rate_hz, channel_count);
-
-        let mut peak_q15 = 0_u32;
-        let mut true_peak_q15 = 0_u32;
-        let mut full_scale_samples = 0_u64;
-        let mut discontinuity_candidates = 0_u64;
-        let mut sum_squares = 0_u128;
-        let threshold = u32::from(self.config.discontinuity_threshold_q15);
-
-        for (index, sample) in samples.iter().copied().enumerate() {
-            let channel = index % channel_count;
-            true_peak_q15 = true_peak_q15.max(amplitude_to_q15(f64::from(
-                self.true_peak_estimator.observe_sample(
-                    f32::from(sample) / 32_768.0,
-                    channel,
-                    channel_count,
-                ),
-            )));
-            let magnitude = i64::from(sample).unsigned_abs();
-            peak_q15 = peak_q15.max(magnitude.min(u64::from(u32::MAX)) as u32);
-            sum_squares = sum_squares.saturating_add(u128::from(magnitude) * u128::from(magnitude));
-            if sample == i16::MIN || sample == i16::MAX {
-                full_scale_samples = full_scale_samples.saturating_add(1);
-            }
-
-            if threshold > 0
-                && let Some(previous) = self.previous_samples[channel]
-            {
-                let delta = (i64::from(sample) - previous).unsigned_abs();
-                if delta >= u64::from(threshold) {
-                    discontinuity_candidates = discontinuity_candidates.saturating_add(1);
-                }
-            }
-            self.previous_samples[channel] = Some(i64::from(sample));
-        }
-
-        true_peak_q15 = true_peak_q15.max(peak_q15);
-        let rms_q15 = if samples.is_empty() {
-            0
-        } else {
-            integer_sqrt(sum_squares / samples.len() as u128).min(u128::from(u32::MAX)) as u32
-        };
-
-        Ok(AudioFrameMetrics {
-            sample_rate_hz,
-            channels,
-            samples: samples.len() as u64,
-            peak_q15,
-            true_peak_q15,
-            rms_q15,
-            full_scale_samples,
-            discontinuity_candidates,
-            discontinuity_threshold_q15: self.config.discontinuity_threshold_q15,
-        })
     }
 
     /// Lightweight sample-domain measurement for production render hot paths.
