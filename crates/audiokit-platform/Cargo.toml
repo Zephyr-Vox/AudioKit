@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 default = []
 native-cpal = ["dep:cpal"]
+linux-pulseaudio = ["native-cpal", "cpal/pulseaudio"]
 windows-process-loopback = ["native-cpal", "dep:windows", "dep:windows-core"]
 
 [dependencies]
@@ -18,8 +19,8 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-core = { version = "=0.62.2", optional = true }
-windows = { version = "=0.62.2", optional = true, features = [
+windows-core = { version = "0.62.2", optional = true }
+windows = { version = "0.62.2", optional = true, features = [
     "Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com",
     "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant",
 ] }

@@ -247,13 +247,94 @@ pub struct InboundPacket {
     pub payload: Vec<u8>,
 }
 
+/// Runtime lifecycle state of [`crate::AudioEngine`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum EngineLifecycleState {
+    /// Standby outside any voice channel: microphone is closed, worker parks on a condvar with
+    /// zero idle wakeups, and playback opens lazily only while playing UI sound cues.
+    #[default]
+    Standby,
+    /// Attached to an active voice channel. When `listen_only` is `true`, microphone open failed
+    /// (missing hardware or denied OS permission) and playback continues uninterrupted.
+    Active {
+        /// `true` when microphone capture is unavailable and only playback is running.
+        listen_only: bool,
+    },
+}
+
+/// Hardware stream direction reported in [`EngineEvent::DeviceLost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineDeviceDirection {
+    /// Microphone capture stream.
+    Input,
+    /// Speaker / headphone playback stream.
+    Output,
+    /// Desktop or process-tree loopback capture stream.
+    DesktopLoopback,
+}
+
+/// Structured lifecycle and hardware health events pushed from [`crate::AudioEngine`] to an
+/// injected [`EngineEventSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    /// Engine transitioned between standby, active full-duplex, and active listen-only states.
+    LifecycleChanged(EngineLifecycleState),
+    /// Microphone open failed while attaching a voice session; engine degraded to listen-only.
+    CaptureDegraded {
+        /// Human-readable OS or host failure detail.
+        reason: String,
+    },
+    /// An active hardware stream reported a terminal device-lost / callback failure.
+    DeviceLost {
+        /// Which stream direction failed.
+        direction: EngineDeviceDirection,
+        /// Human-readable backend failure detail.
+        reason: String,
+    },
+    /// Local desktop audio loopback capture stopped (explicitly or because the target exited).
+    DesktopCaptureEnded {
+        /// `Some(reason)` when terminated by target process exit or backend failure; `None` on stop.
+        reason: Option<String>,
+    },
+    /// Recoverable command or pipeline error (for example invalid settings or reopen failure).
+    Error(String),
+}
+
+/// Push-mode runtime callback interface injected into [`crate::AudioEngine`].
+///
+/// Methods are called from the dedicated audio worker thread and MUST remain fast and nonblocking
+/// (for example `try_send` into a Tokio channel or updating a latest-only UI watch cell).
+pub trait EngineEventSink: Send + Sync + 'static {
+    /// Delivers one encoded outbound voice or desktop Opus packet immediately upon creation.
+    fn on_outbound_packet(&self, _packet: OutboundPacket) {}
+    /// Delivers a latest-only telemetry and speaking-activity snapshot (~30 Hz while active).
+    fn on_telemetry(&self, _telemetry: EngineTelemetry) {}
+    /// Delivers a structured lifecycle, degradation, device-lost, or error event.
+    fn on_event(&self, _event: EngineEvent) {}
+}
+
 /// Fire-and-forget control commands dispatched from a client runtime to [`crate::AudioEngine`].
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
+    /// Enters active voice-channel mode: opens playback and microphone (degrading gracefully to
+    /// [`EngineLifecycleState::Active { listen_only: true }`] if microphone capture is unavailable).
+    AttachSession,
+    /// Leaves the active voice channel: closes microphone and desktop capture, clears remote
+    /// sources, and returns to [`EngineLifecycleState::Standby`].
+    DetachSession,
     /// Applies updated local audio settings (gains, mute/deafen, VAD/PTT, devices, DSP, ptime).
     UpdateSettings(EngineAudioSettings),
     /// Fast path for updating push-to-talk active state without resending full settings.
     SetPttActive(bool),
+    /// Applies server-side moderation mute state independently from the user's local mute toggle.
+    SetServerMute {
+        /// When `true`, suppresses outbound microphone voice transmission.
+        voice_muted: bool,
+        /// When `true`, suppresses outbound desktop audio transmission.
+        desktop_muted: bool,
+    },
     /// Sets local playback gain (`0.0..=2.0`) and mute override for one remote source/stream.
     SetRemoteSourceGain {
         /// Target participant and stream key.
@@ -285,12 +366,22 @@ pub enum EngineCommand {
 /// Latest-only diagnostic and speaking-activity projection exported by [`crate::AudioEngine`].
 #[derive(Debug, Clone, Default)]
 pub struct EngineTelemetry {
+    /// Current engine lifecycle state (standby, active duplex, or active listen-only).
+    pub lifecycle: EngineLifecycleState,
     /// Whether the local user's microphone gate is currently transmitting speech.
     pub local_speaking: bool,
     /// Filtered local microphone RMS level in dBFS (`None` on exact silence).
     pub local_input_dbfs: Option<f32>,
-    /// Remote sources currently detected as energy-active in the render mixer.
+    /// Whether server moderation is currently suppressing outbound voice transmission.
+    pub server_voice_muted: bool,
+    /// Whether server moderation is currently suppressing outbound desktop audio transmission.
+    pub server_desktop_muted: bool,
+    /// All remote sources currently detected as energy-active in the render mixer.
     pub active_remote_sources: Vec<SourceKey>,
+    /// Active remote voice (`StreamKind::Voice`) sources for participant speaking indicators.
+    pub active_voice_sources: Vec<SourceKey>,
+    /// Active remote desktop audio (`StreamKind::Desktop`) sources for screen/audio indicators.
+    pub active_desktop_sources: Vec<SourceKey>,
     /// Most recent capture worker block execution duration in microseconds.
     pub capture_cpu_us: u64,
     /// Most recent render worker block execution duration in microseconds.

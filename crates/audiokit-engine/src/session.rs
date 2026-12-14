@@ -1,8 +1,8 @@
 //! Deterministic, single-worker duplex voice, desktop loopback, AEC reference, and cue session.
 
 use crate::config::{
-    EngineAudioSettings, EngineError, EngineTelemetry, InboundPacket, InputMode, OutboundPacket,
-    SoundCuePcm,
+    EngineAudioSettings, EngineError, EngineLifecycleState, EngineTelemetry, InboundPacket,
+    InputMode, OutboundPacket, SoundCuePcm,
 };
 use crate::cue::CueMixer;
 use audiokit::activity::{ActivityConfig, ActivityDetector};
@@ -94,6 +94,8 @@ pub struct VoiceSessionCore {
     mic_vad: ActivityDetector,
     mic_vad_dbfs: Option<f32>,
     local_speaking: bool,
+    server_voice_muted: bool,
+    server_desktop_muted: bool,
     mic_scratch: Vec<f32>,
     mic_post_scratch: Vec<f32>,
 
@@ -105,6 +107,7 @@ pub struct VoiceSessionCore {
 
     receive: ReceiveGraph,
     remote_gains: BTreeMap<SourceKey, RemoteGainState>,
+    remote_kinds: BTreeMap<SourceKey, StreamKind>,
     cue_mixer: CueMixer,
     cue_source_registered: bool,
     cue_tail_blocks: u8,
@@ -120,6 +123,8 @@ pub struct VoiceSessionCore {
     last_capture_cpu_us: u64,
     last_render_cpu_us: u64,
     active_remote_sources: Vec<SourceKey>,
+    active_voice_sources: Vec<SourceKey>,
+    active_desktop_sources: Vec<SourceKey>,
 }
 
 impl VoiceSessionCore {
@@ -167,6 +172,8 @@ impl VoiceSessionCore {
             mic_vad,
             mic_vad_dbfs: None,
             local_speaking: false,
+            server_voice_muted: false,
+            server_desktop_muted: false,
             mic_scratch: Vec::with_capacity(4800),
             mic_post_scratch: Vec::with_capacity(4800),
             desktop_input_format: None,
@@ -176,6 +183,7 @@ impl VoiceSessionCore {
             desktop_scratch: Vec::with_capacity(9600),
             receive,
             remote_gains: BTreeMap::new(),
+            remote_kinds: BTreeMap::new(),
             cue_mixer: CueMixer::new(playback_format),
             cue_source_registered: false,
             cue_tail_blocks: 0,
@@ -189,6 +197,8 @@ impl VoiceSessionCore {
             last_capture_cpu_us: 0,
             last_render_cpu_us: 0,
             active_remote_sources: Vec::with_capacity(32),
+            active_voice_sources: Vec::with_capacity(32),
+            active_desktop_sources: Vec::with_capacity(8),
         })
     }
 
@@ -210,6 +220,11 @@ impl VoiceSessionCore {
     /// Returns whether desktop audio loopback encoding is currently attached.
     pub fn is_desktop_capture_active(&self) -> bool {
         self.desktop_capture.is_some()
+    }
+
+    /// Returns `true` while any UI sound cue or its limiter lookahead tail is still draining.
+    pub fn has_active_cue_audio(&self) -> bool {
+        self.cue_mixer.has_active_cues() || self.cue_source_registered
     }
 
     /// Rebinds the microphone capture pipeline after reopening a new input hardware device.
@@ -451,6 +466,34 @@ impl VoiceSessionCore {
         }
     }
 
+    /// Applies server-side moderation mute state independently from the user's local mute toggle.
+    pub fn set_server_mute(&mut self, voice_muted: bool, desktop_muted: bool) {
+        self.server_voice_muted = voice_muted;
+        self.server_desktop_muted = desktop_muted;
+        if voice_muted {
+            self.local_speaking = false;
+        }
+    }
+
+    /// Retires all active remote sources (for example when detaching from a voice channel) while
+    /// preserving local playback settings and cached UI sound cues.
+    pub fn clear_remote_sources(&mut self) {
+        let keys: Vec<SourceKey> = self.remote_kinds.keys().copied().collect();
+        for key in keys {
+            self.receive.remove_source(key);
+        }
+        self.remote_gains.clear();
+        self.remote_kinds.clear();
+        self.active_remote_sources.clear();
+        self.active_voice_sources.clear();
+        self.active_desktop_sources.clear();
+        self.local_speaking = false;
+        self.mic_vad_dbfs = None;
+        self.mic_packet_fifo.clear();
+        self.mic_tx_active = false;
+        self.ref_fifo.clear();
+    }
+
     /// Dynamically updates outbound Opus voice bitrate in bits/second without resetting codec state.
     pub fn set_voice_bitrate_bps(&mut self, bits_per_second: u32) -> AudioResult<()> {
         self.mic_encoder.set_target_bitrate_bps(bits_per_second)
@@ -497,6 +540,7 @@ impl VoiceSessionCore {
     /// Removes a remote source immediately from playback and gain tables.
     pub fn remove_remote_source(&mut self, key: SourceKey) {
         self.remote_gains.remove(&key);
+        self.remote_kinds.remove(&key);
         self.receive.remove_source(key);
     }
 
@@ -550,6 +594,7 @@ impl VoiceSessionCore {
             self.mic_vad_dbfs = env_db.is_finite().then_some(env_db as f32);
 
             let gate_open = !self.settings.mic_muted
+                && !self.server_voice_muted
                 && match self.settings.input_mode {
                     InputMode::VoiceActivity { .. } => vad_active,
                     InputMode::PushToTalk { active } => active,
@@ -660,17 +705,27 @@ impl VoiceSessionCore {
         };
         self.desktop_scratch.clear();
         self.desktop_scratch.extend_from_slice(native_pcm);
+        let was_audible = self.desktop_input_gain.current_gain() > 0.0;
+        let target_gain = if self.server_desktop_muted {
+            0.0
+        } else {
+            self.settings.desktop_capture_gain
+        };
         self.desktop_input_gain
             .apply_interleaved(
                 &mut self.desktop_scratch,
                 input_fmt.channels(),
                 input_fmt.sample_rate_hz(),
-                self.settings.desktop_capture_gain,
+                target_gain,
                 MixConfig {
                     fade_ms: GAIN_FADE_MS,
                 },
             )
             .map_err(|e| AudioError::Processing(e.to_string()))?;
+        let still_audible = self.desktop_input_gain.current_gain() > 0.0;
+        if self.server_desktop_muted && !was_audible && !still_audible {
+            return Ok(());
+        }
 
         let ptime = self.settings.opus_ptime;
         let seq = &mut self.desktop_seq;
@@ -754,6 +809,7 @@ impl VoiceSessionCore {
                 },
                 Box::new(decoder),
             )?;
+            self.remote_kinds.insert(packet.source, packet.kind);
             let gain_state = *self.remote_gains.entry(packet.source).or_default();
             let effective = self.effective_remote_gain(gain_state);
             self.receive.set_gain(packet.source, effective)?;
@@ -810,9 +866,15 @@ impl VoiceSessionCore {
 
         let cue_key = cue_source_key();
         self.active_remote_sources.clear();
+        self.active_voice_sources.clear();
+        self.active_desktop_sources.clear();
         for src in &self.render_metrics.sources {
             if src.active && src.key != cue_key {
                 self.active_remote_sources.push(src.key);
+                match self.remote_kinds.get(&src.key).copied() {
+                    Some(StreamKind::Desktop) => self.active_desktop_sources.push(src.key),
+                    _ => self.active_voice_sources.push(src.key),
+                }
             }
         }
         self.last_render_cpu_us = started.elapsed().as_micros() as u64;
@@ -836,9 +898,14 @@ impl VoiceSessionCore {
             encoder_lookahead_frames: self.mic_encoder.lookahead().map(|f| f.get()),
         };
         EngineTelemetry {
+            lifecycle: EngineLifecycleState::default(),
             local_speaking: self.local_speaking,
             local_input_dbfs: self.mic_vad_dbfs,
+            server_voice_muted: self.server_voice_muted,
+            server_desktop_muted: self.server_desktop_muted,
             active_remote_sources: self.active_remote_sources.clone(),
+            active_voice_sources: self.active_voice_sources.clone(),
+            active_desktop_sources: self.active_desktop_sources.clone(),
             capture_cpu_us: self.last_capture_cpu_us,
             render_cpu_us: self.last_render_cpu_us,
             receive_stats: self.receive.statistics(),

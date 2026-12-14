@@ -723,3 +723,388 @@ fn update_settings_is_atomic_applies_receive_policy_and_output_switch_preserves_
         "set_playback_format did not reset Sonora AEC3 frontend for the changed acoustic path"
     );
 }
+
+/// Regression (migrated from legacy testkit): valid in-range `[-1.0, 1.0]` 44.1 kHz microphone
+/// PCM resampled to 48 kHz produces Gibbs ringing slightly above `1.0`; `CapturePcmGraph` must
+/// clamp finite resampler overshoot before Sonora APM rather than fatally aborting capture.
+#[test]
+fn capture_pcm_graph_with_sonora_survives_44100_to_48000_overshoot() {
+    use audiokit::graph::GraphState;
+    use audiokit::graph::capture_pcm::{CapturePcmConfig, CapturePcmGraph};
+    use audiokit::resample::ResamplerConfig;
+    use audiokit_processing_sonora::{AudioProcessingOptions, SonoraProcessor};
+
+    let input_fmt = AudioFormat::new(44_100, ChannelLayout::Mono).unwrap();
+    let output_fmt = AudioFormat::new(48_000, ChannelLayout::Mono).unwrap();
+    let processor = SonoraProcessor::new(
+        output_fmt,
+        output_fmt,
+        false,
+        AudioProcessingOptions::default(),
+    )
+    .unwrap();
+    let mut graph = CapturePcmGraph::new(
+        CapturePcmConfig {
+            input_format: input_fmt,
+            output_format: output_fmt,
+            kind: StreamKind::Voice,
+            resampler: ResamplerConfig::default(),
+            max_ingress_ms: 200,
+        },
+        Some(Box::new(processor)),
+    )
+    .unwrap();
+
+    let mut pcm = vec![0.0_f32; 4_410];
+    for sample in &mut pcm[1_000..1_200] {
+        *sample = 1.0;
+    }
+    for sample in &mut pcm[1_200..1_400] {
+        *sample = -1.0;
+    }
+    assert!(graph.push_native(&pcm).is_ok());
+    assert_eq!(graph.state(), GraphState::Running);
+}
+
+struct RecordingSink {
+    outbound: std::sync::Mutex<Vec<audiokit_engine::OutboundPacket>>,
+    events: std::sync::Mutex<Vec<audiokit_engine::EngineEvent>>,
+    last_telemetry: std::sync::Mutex<Option<audiokit_engine::EngineTelemetry>>,
+}
+
+impl RecordingSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outbound: std::sync::Mutex::new(Vec::new()),
+            events: std::sync::Mutex::new(Vec::new()),
+            last_telemetry: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+impl audiokit_engine::EngineEventSink for RecordingSink {
+    fn on_outbound_packet(&self, packet: audiokit_engine::OutboundPacket) {
+        self.outbound.lock().unwrap().push(packet);
+    }
+    fn on_telemetry(&self, telemetry: audiokit_engine::EngineTelemetry) {
+        *self.last_telemetry.lock().unwrap() = Some(telemetry);
+    }
+    fn on_event(&self, event: audiokit_engine::EngineEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+#[test]
+fn standby_lifecycle_push_sink_lazy_cue_server_mute_and_stream_kind_telemetry() {
+    use audiokit_engine::{EngineEvent, EngineLifecycleState};
+
+    let host = Arc::new(VirtualAudioHost::new());
+    let sink = RecordingSink::new();
+    let settings = EngineAudioSettings {
+        input_mode: InputMode::AlwaysOn,
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut engine =
+        AudioEngine::start_standby_with_host(host.clone(), settings, Some(sink.clone())).unwrap();
+
+    // Standby boot opens neither microphone nor speaker.
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(host.take_mic_ingress().is_none());
+    assert!(host.take_playback_egress().is_none());
+    assert_eq!(engine.telemetry().lifecycle, EngineLifecycleState::Standby);
+
+    // PlayCue lazily opens playback in Standby without opening the microphone.
+    let cue = cue_from_vec(48_000, 2, sine(48_000, 2, 1_440, 880.0, 0.4));
+    assert!(engine.send_command(EngineCommand::PlayCue { cue, gain: 0.9 }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut spk_out = loop {
+        if let Some(egress) = host.take_playback_egress() {
+            break egress;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lazy playback did not open for PlayCue"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(host.take_mic_ingress().is_none());
+
+    let mut cue_nonzero = 0_usize;
+    for _ in 0..10 {
+        spk_out.begin_callback();
+        for _ in 0..480 {
+            let f = spk_out.next_frame(None);
+            if f.samples[0].abs() > 0.02 {
+                cue_nonzero += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cue_nonzero >= 100,
+        "lazy standby cue did not produce audible PCM"
+    );
+
+    // AttachSession transitions to Active { listen_only: false } and opens microphone.
+    assert!(engine.send_command(EngineCommand::AttachSession));
+    let mut mic_in = loop {
+        if let Some(ingress) = host.take_mic_ingress() {
+            break ingress;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "AttachSession did not open microphone"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let tone = sine(48_000, 1, 480, 440.0, 0.35);
+    let voice_peer = remote_key(55, 1);
+    let desktop_peer = remote_key(55, 2);
+    let mut desktop_enc =
+        VoiceSessionCore::new(mono_48k(), stereo_48k(), EngineAudioSettings::default()).unwrap();
+    desktop_enc.start_desktop_capture(stereo_48k()).unwrap();
+    let desk_tone = sine(48_000, 2, 480, 660.0, 0.35);
+    let mut desk_pkts = Vec::new();
+    for _ in 0..10 {
+        desktop_enc
+            .process_desktop_capture(&desk_tone, |p| desk_pkts.push(p))
+            .unwrap();
+    }
+    for pkt in desk_pkts {
+        assert!(engine.push_inbound_packet(InboundPacket {
+            source: desktop_peer,
+            epoch: StreamEpoch(1),
+            kind: StreamKind::Desktop,
+            sequence: pkt.sequence,
+            duration: pkt.duration,
+            arrival_ns: 0,
+            payload: pkt.payload,
+        }));
+    }
+
+    let mut forwarded = 0_usize;
+    let mut saw_split_active = false;
+    let loop_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < loop_deadline && !saw_split_active {
+        mic_in.begin_callback();
+        for &s in &tone {
+            mic_in.push(&[s], None, CaptureFlags::default());
+        }
+        let pushed: Vec<_> = {
+            let guard = sink.outbound.lock().unwrap();
+            let drain = guard[forwarded..].to_vec();
+            forwarded = guard.len();
+            drain
+        };
+        for pkt in pushed {
+            assert!(engine.push_inbound_packet(InboundPacket {
+                source: voice_peer,
+                epoch: StreamEpoch(1),
+                kind: StreamKind::Voice,
+                sequence: pkt.sequence,
+                duration: pkt.duration,
+                arrival_ns: 0,
+                payload: pkt.payload,
+            }));
+        }
+        spk_out.begin_callback();
+        for _ in 0..480 {
+            let _ = spk_out.next_frame(None);
+        }
+        let telem = engine.telemetry();
+        if telem.active_voice_sources.contains(&voice_peer)
+            && telem.active_desktop_sources.contains(&desktop_peer)
+        {
+            saw_split_active = true;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        forwarded >= 4,
+        "push sink did not receive outbound voice packets"
+    );
+    assert!(
+        saw_split_active,
+        "telemetry did not split active_voice_sources vs active_desktop_sources"
+    );
+
+    // Server moderation mute blocks further outbound voice transmission cleanly.
+    assert!(engine.send_command(EngineCommand::SetServerMute {
+        voice_muted: true,
+        desktop_muted: true,
+    }));
+    std::thread::sleep(Duration::from_millis(20));
+    let count_before_mute = sink.outbound.lock().unwrap().len();
+    for _ in 0..10 {
+        mic_in.begin_callback();
+        for &s in &tone {
+            mic_in.push(&[s], None, CaptureFlags::default());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after_ramp = sink.outbound.lock().unwrap().len();
+    assert!(after_ramp <= count_before_mute + 3);
+    let frozen_count = sink.outbound.lock().unwrap().len();
+    for _ in 0..8 {
+        mic_in.begin_callback();
+        for &s in &tone {
+            mic_in.push(&[s], None, CaptureFlags::default());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        sink.outbound.lock().unwrap().len(),
+        frozen_count,
+        "server voice mute did not suppress idle packets after fade-out"
+    );
+    assert!(engine.telemetry().server_voice_muted);
+
+    // DetachSession returns cleanly to Standby.
+    assert!(engine.send_command(EngineCommand::DetachSession));
+    let detach_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < detach_deadline
+        && engine.telemetry().lifecycle != EngineLifecycleState::Standby
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.telemetry().lifecycle, EngineLifecycleState::Standby);
+    assert!(
+        sink.events
+            .lock()
+            .unwrap()
+            .contains(&EngineEvent::LifecycleChanged(
+                EngineLifecycleState::Active { listen_only: false }
+            ))
+    );
+    engine.stop();
+}
+
+struct NoMicVirtualHost(VirtualAudioHost);
+
+impl AudioHost for NoMicVirtualHost {
+    fn list_devices(
+        &self,
+    ) -> Result<Vec<audiokit_engine::DeviceDescriptor>, audiokit_engine::AudioHostError> {
+        self.0.list_devices()
+    }
+    fn desktop_capabilities(&self) -> audiokit_engine::DesktopCaptureCapabilities {
+        self.0.desktop_capabilities()
+    }
+    fn open_microphone(
+        &self,
+        _device_id: Option<&str>,
+        _preferred: AudioFormat,
+        _queue_ms: u16,
+        _domain: audiokit::ClockDomain,
+    ) -> Result<audiokit_platform::host::CaptureHandle, audiokit_engine::AudioHostError> {
+        Err(audiokit_engine::AudioHostError::PermissionDenied(
+            "microphone permission denied".into(),
+        ))
+    }
+    fn open_playback(
+        &self,
+        device_id: Option<&str>,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        prebuffer_ms: u16,
+    ) -> Result<audiokit_platform::host::PlaybackHandle, audiokit_engine::AudioHostError> {
+        self.0
+            .open_playback(device_id, preferred, queue_ms, prebuffer_ms)
+    }
+    fn open_desktop_capture(
+        &self,
+        target: audiokit_engine::DesktopCaptureTarget,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        domain: audiokit::ClockDomain,
+    ) -> Result<audiokit_platform::host::CaptureHandle, audiokit_engine::AudioHostError> {
+        self.0
+            .open_desktop_capture(target, preferred, queue_ms, domain)
+    }
+}
+
+#[test]
+fn attach_session_degrades_gracefully_to_listen_only_when_mic_unavailable() {
+    use audiokit_engine::{EngineEvent, EngineLifecycleState};
+
+    let host = Arc::new(NoMicVirtualHost(VirtualAudioHost::new()));
+    let sink = RecordingSink::new();
+    let mut engine = AudioEngine::start_standby_with_host(
+        host.clone(),
+        EngineAudioSettings::default(),
+        Some(sink.clone()),
+    )
+    .unwrap();
+
+    assert!(engine.send_command(EngineCommand::AttachSession));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && engine.telemetry().lifecycle != (EngineLifecycleState::Active { listen_only: true })
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        engine.telemetry().lifecycle,
+        EngineLifecycleState::Active { listen_only: true }
+    );
+    assert!(
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::CaptureDegraded { .. })),
+        "expected CaptureDegraded event when mic open failed"
+    );
+
+    // Remote voice still plays cleanly in listen-only mode.
+    let mut spk_out = host.0.take_playback_egress().expect("playback opened");
+    let mut enc = VoiceSessionCore::new(
+        mono_48k(),
+        stereo_48k(),
+        EngineAudioSettings {
+            input_mode: InputMode::AlwaysOn,
+            ..EngineAudioSettings::default()
+        },
+    )
+    .unwrap();
+    let tone = sine(48_000, 1, 480, 440.0, 0.4);
+    let peer = remote_key(88, 1);
+    for _ in 0..12 {
+        enc.process_mic_capture(&tone, |p| {
+            let _ = engine.push_inbound_packet(InboundPacket {
+                source: peer,
+                epoch: StreamEpoch(1),
+                kind: StreamKind::Voice,
+                sequence: p.sequence,
+                duration: p.duration,
+                arrival_ns: 0,
+                payload: p.payload,
+            });
+        })
+        .unwrap();
+    }
+    let mut audible = 0_usize;
+    for _ in 0..20 {
+        spk_out.begin_callback();
+        for _ in 0..480 {
+            let f = spk_out.next_frame(None);
+            if f.samples[0].abs() > 0.02 {
+                audible += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        audible >= 100,
+        "listen-only mode failed to play remote audio: audible={audible}"
+    );
+    engine.stop();
+}

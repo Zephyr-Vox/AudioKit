@@ -164,7 +164,7 @@ fn choose_config(
     };
     ranges
         .into_iter()
-        .filter(|r| r.channels() > 0 && r.channels() <= 32)
+        .filter(|r| r.channels() > 0 && usize::from(r.channels()) <= ports::MAX_DEVICE_CHANNELS)
         .filter_map(|r| {
             let precision = match r.sample_format() {
                 SampleFormat::F32 => 0,
@@ -260,7 +260,7 @@ pub fn capture_callback_at<T: Sample>(
     ingress.begin_callback_at(handoff_ns);
     let format = ingress.format();
     let channels = usize::from(format.channels());
-    let mut samples = [0.0; 32];
+    let mut samples = [0.0; ports::MAX_DEVICE_CHANNELS];
     for (index, frame) in data.chunks_exact(channels).enumerate() {
         for (destination, sample) in samples.iter_mut().zip(frame) {
             *destination = f32::from_sample(*sample);

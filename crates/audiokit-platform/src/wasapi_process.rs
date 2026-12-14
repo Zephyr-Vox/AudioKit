@@ -667,7 +667,7 @@ fn capture_packets(
                 pending_discontinuity = true;
             }
             for index in 0..frames as usize {
-                let mut converted = [0.0; 32];
+                let mut converted = [0.0; ports::MAX_DEVICE_CHANNELS];
                 if let Some(bytes) = raw_bytes {
                     let frame_offset = index * channels * 2;
                     for (channel, slot) in converted.iter_mut().enumerate().take(channels) {

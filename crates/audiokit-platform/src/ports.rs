@@ -21,11 +21,17 @@ pub struct CaptureFlags {
     pub timestamp_error: bool,
 }
 
+/// Maximum native device channel count carried inline by [`DeviceFrame`] (up to 7.1 surround).
+///
+/// Bounding each SPSC slot to 8 channels keeps [`DeviceFrame`] compact (~72 bytes vs 168 bytes
+/// for 32 channels), cutting SPSC ring memory by ~2.3x and improving callback cache locality.
+pub const MAX_DEVICE_CHANNELS: usize = 8;
+
 /// One preallocated native sample frame. Unused channels remain zero.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceFrame {
-    /// Native, post-conversion samples; only format.channels() are meaningful.
-    pub samples: [f32; 32],
+    /// Native, post-conversion samples; only `format.channels()` are meaningful.
+    pub samples: [f32; MAX_DEVICE_CHANNELS],
     /// Device sample cursor, not an encoded-packet sequence number.
     pub sample_position: u64,
     /// Raw backend clock nanoseconds. This is NOT a mapped host monotonic timestamp.
@@ -38,7 +44,7 @@ pub struct DeviceFrame {
 impl Default for DeviceFrame {
     fn default() -> Self {
         Self {
-            samples: [0.0; 32],
+            samples: [0.0; MAX_DEVICE_CHANNELS],
             sample_position: 0,
             device_timestamp_ns: None,
             host_handoff_ns: None,
@@ -212,6 +218,12 @@ pub fn capture_pair(
     format: AudioFormat,
     capacity_frames: usize,
 ) -> AudioResult<(CaptureIngress, FrameReader)> {
+    if usize::from(format.channels()) > MAX_DEVICE_CHANNELS {
+        return Err(AudioError::Unsupported(format!(
+            "capture channel count {} exceeds MAX_DEVICE_CHANNELS ({MAX_DEVICE_CHANNELS})",
+            format.channels()
+        )));
+    }
     if capacity_frames == 0 {
         return Err(AudioError::InvalidConfig(
             "capture capacity must be positive".into(),
@@ -352,6 +364,12 @@ pub fn playback_pair(
     capacity_frames: usize,
     prebuffer_frames: usize,
 ) -> AudioResult<(FrameWriter, PlaybackEgress, FrameReader)> {
+    if usize::from(format.channels()) > MAX_DEVICE_CHANNELS {
+        return Err(AudioError::Unsupported(format!(
+            "playback channel count {} exceeds MAX_DEVICE_CHANNELS ({MAX_DEVICE_CHANNELS})",
+            format.channels()
+        )));
+    }
     if capacity_frames == 0 || prebuffer_frames > capacity_frames {
         return Err(AudioError::InvalidConfig(
             "invalid playback capacity/prebuffer".into(),
