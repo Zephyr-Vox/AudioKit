@@ -293,9 +293,11 @@ pub enum EngineEvent {
         /// Human-readable backend failure detail.
         reason: String,
     },
-    /// Local desktop audio loopback capture stopped (explicitly or because the target exited).
+    /// Local desktop audio loopback capture stopped (explicitly, on failed start, or because the
+    /// target exited).
     DesktopCaptureEnded {
-        /// `Some(reason)` when terminated by target process exit or backend failure; `None` on stop.
+        /// `Some(reason)` when startup failed or capture was terminated by target exit / backend
+        /// failure; `None` on explicit stop or session detach.
         reason: Option<String>,
     },
     /// Recoverable command or pipeline error (for example invalid settings or reopen failure).

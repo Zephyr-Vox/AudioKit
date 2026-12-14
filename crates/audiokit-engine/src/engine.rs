@@ -590,28 +590,39 @@ fn run_worker(mut ctx: WorkerContext) {
                 EngineCommand::StartDesktopCapture(target) => {
                     let preferred = AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Stereo)
                         .expect("valid format");
-                    match open_desktop_stream(&ctx.host, target, preferred, desktop_domain) {
-                        Ok(mut handle) => {
-                            let fmt = handle.port.format();
-                            if let Err(err) = ctx.session.start_desktop_capture(fmt) {
-                                let _ = handle.port.stop();
-                                let msg = err.to_string();
-                                last_error = Some(msg.clone());
-                                emit_event(&ctx.sink, EngineEvent::Error(msg));
-                            } else {
-                                if let Some(mut old) = desktop.take() {
-                                    let _ = old.port.stop();
+                    let start_result =
+                        open_desktop_stream(&ctx.host, target, preferred, desktop_domain)
+                            .map_err(|err| err.to_string())
+                            .and_then(|mut handle| {
+                                let fmt = handle.port.format();
+                                if let Err(err) = ctx.session.start_desktop_capture(fmt) {
+                                    let _ = handle.port.stop();
+                                    Err(err.to_string())
+                                } else {
+                                    Ok((handle, fmt))
                                 }
-                                desktop_read_buf.resize(block_samples(fmt, 20), 0.0);
-                                desktop = Some(handle);
-                                last_error = None;
-                                force_telemetry = true;
+                            });
+                    match start_result {
+                        Ok((handle, fmt)) => {
+                            if let Some(mut old) = desktop.take() {
+                                let _ = old.port.stop();
                             }
+                            desktop_read_buf.resize(block_samples(fmt, 20), 0.0);
+                            desktop = Some(handle);
+                            last_error = None;
+                            force_telemetry = true;
                         }
-                        Err(err) => {
-                            let msg = err.to_string();
+                        Err(msg) => {
+                            if let Some(mut old) = desktop.take() {
+                                let _ = old.port.stop();
+                            }
+                            let _ = ctx.session.stop_desktop_capture();
                             last_error = Some(msg.clone());
-                            emit_event(&ctx.sink, EngineEvent::Error(msg));
+                            emit_event(
+                                &ctx.sink,
+                                EngineEvent::DesktopCaptureEnded { reason: Some(msg) },
+                            );
+                            force_telemetry = true;
                         }
                     }
                 }

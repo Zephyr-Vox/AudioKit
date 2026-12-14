@@ -1108,3 +1108,95 @@ fn attach_session_degrades_gracefully_to_listen_only_when_mic_unavailable() {
     );
     engine.stop();
 }
+
+struct FailingDesktopHost(VirtualAudioHost);
+
+impl AudioHost for FailingDesktopHost {
+    fn list_devices(
+        &self,
+    ) -> Result<Vec<audiokit_engine::DeviceDescriptor>, audiokit_engine::AudioHostError> {
+        self.0.list_devices()
+    }
+    fn desktop_capabilities(&self) -> audiokit_engine::DesktopCaptureCapabilities {
+        self.0.desktop_capabilities()
+    }
+    fn open_microphone(
+        &self,
+        device_id: Option<&str>,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        domain: audiokit::ClockDomain,
+    ) -> Result<audiokit_platform::host::CaptureHandle, audiokit_engine::AudioHostError> {
+        self.0
+            .open_microphone(device_id, preferred, queue_ms, domain)
+    }
+    fn open_playback(
+        &self,
+        device_id: Option<&str>,
+        preferred: AudioFormat,
+        queue_ms: u16,
+        prebuffer_ms: u16,
+    ) -> Result<audiokit_platform::host::PlaybackHandle, audiokit_engine::AudioHostError> {
+        self.0
+            .open_playback(device_id, preferred, queue_ms, prebuffer_ms)
+    }
+    fn open_desktop_capture(
+        &self,
+        _target: audiokit_engine::DesktopCaptureTarget,
+        _preferred: AudioFormat,
+        _queue_ms: u16,
+        _domain: audiokit::ClockDomain,
+    ) -> Result<audiokit_platform::host::CaptureHandle, audiokit_engine::AudioHostError> {
+        Err(audiokit_engine::AudioHostError::UnsupportedPlatform(
+            "process loopback denied".into(),
+        ))
+    }
+}
+
+#[test]
+fn start_desktop_capture_failure_emits_desktop_capture_ended_with_reason() {
+    use audiokit_engine::{DesktopCaptureTarget, EngineEvent, EngineLifecycleState};
+
+    let host = Arc::new(FailingDesktopHost(VirtualAudioHost::new()));
+    let sink = RecordingSink::new();
+    let mut engine = AudioEngine::start_standby_with_host(
+        host,
+        EngineAudioSettings::default(),
+        Some(sink.clone()),
+    )
+    .unwrap();
+
+    assert!(engine.send_command(EngineCommand::AttachSession));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && engine.telemetry().lifecycle != (EngineLifecycleState::Active { listen_only: false })
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(engine.send_command(EngineCommand::StartDesktopCapture(
+        DesktopCaptureTarget::ProcessTree {
+            process_id: 4242,
+            include_tree: true,
+        },
+    )));
+    let err_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < err_deadline
+        && !sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::DesktopCaptureEnded { reason: Some(_) }))
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        sink.events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            EngineEvent::DesktopCaptureEnded { reason: Some(msg) } if msg.contains("process loopback denied")
+        )),
+        "expected DesktopCaptureEnded with failure reason"
+    );
+    assert!(!engine.telemetry().desktop_capture_active);
+    engine.stop();
+}
