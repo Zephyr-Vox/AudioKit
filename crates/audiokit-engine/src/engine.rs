@@ -10,7 +10,7 @@ use audiokit_platform::host::{
     AudioHost, CaptureHandle, DesktopCaptureCapabilities, DesktopCaptureTarget, DeviceDescriptor,
     NativeAudioHost, PlaybackHandle,
 };
-use audiokit_platform::ports::FrameReader;
+use audiokit_platform::ports::{FrameReader, PORT_ERROR_STREAM_INVALIDATED};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -318,6 +318,7 @@ fn run_worker(mut ctx: WorkerContext) {
     let mic_domain = ClockDomain::new(1).expect("nonzero mic clock domain");
     let desktop_domain = ClockDomain::new(2).expect("nonzero desktop clock domain");
     let mut desktop: Option<CaptureHandle> = None;
+    let mut desktop_target: Option<DesktopCaptureTarget> = None;
     let mut last_error: Option<String> = None;
     let mut mic_healthy = ctx.mic.is_some();
     let mut playback_healthy = ctx.playback.is_some();
@@ -446,6 +447,7 @@ fn run_worker(mut ctx: WorkerContext) {
                     mic_healthy = false;
                     if let Some(mut old_desk) = desktop.take() {
                         let _ = old_desk.port.stop();
+                        desktop_target = None;
                         if let Ok(tail) = ctx.session.stop_desktop_capture() {
                             for pkt in tail {
                                 emit_outbound(pkt, &ctx.sink, &ctx.outbound_tx);
@@ -558,27 +560,19 @@ fn run_worker(mut ctx: WorkerContext) {
                 }
                 EngineCommand::RemoveRemoteSource(key) => ctx.session.remove_remote_source(key),
                 EngineCommand::StartDesktopCapture(target) => {
-                    let preferred = AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Stereo)
-                        .expect("valid format");
-                    let start_result =
-                        open_desktop_stream(&ctx.host, target, preferred, desktop_domain)
-                            .map_err(|err| err.to_string())
-                            .and_then(|mut handle| {
-                                let fmt = handle.port.format();
-                                if let Err(err) = ctx.session.start_desktop_capture(fmt) {
-                                    let _ = handle.port.stop();
-                                    Err(err.to_string())
-                                } else {
-                                    Ok((handle, fmt))
-                                }
-                            });
-                    match start_result {
-                        Ok((handle, fmt)) => {
+                    match open_and_bind_desktop(
+                        &ctx.host,
+                        &mut ctx.session,
+                        target.clone(),
+                        desktop_domain,
+                        &mut desktop_read_buf,
+                    ) {
+                        Ok(handle) => {
                             if let Some(mut old) = desktop.take() {
                                 let _ = old.port.stop();
                             }
-                            desktop_read_buf.resize(block_samples(fmt, 20), 0.0);
                             desktop = Some(handle);
+                            desktop_target = Some(target);
                             last_error = None;
                             force_telemetry = true;
                         }
@@ -586,6 +580,7 @@ fn run_worker(mut ctx: WorkerContext) {
                             if let Some(mut old) = desktop.take() {
                                 let _ = old.port.stop();
                             }
+                            desktop_target = None;
                             let _ = ctx.session.stop_desktop_capture();
                             last_error = Some(msg.clone());
                             emit_event(
@@ -601,6 +596,7 @@ fn run_worker(mut ctx: WorkerContext) {
                     if let Some(mut old) = desktop.take() {
                         let _ = old.port.stop();
                     }
+                    desktop_target = None;
                     match ctx.session.stop_desktop_capture() {
                         Ok(tail) => {
                             for pkt in tail {
@@ -667,6 +663,18 @@ fn run_worker(mut ctx: WorkerContext) {
                     EngineDeviceDirection::Input => {
                         mic_reopen = None;
                         if matches!(ctx.lifecycle, EngineLifecycleState::Active { .. }) {
+                            if mic_healthy
+                                && ctx.session.settings().input_device_id.is_none()
+                                && is_default_device_unchanged(
+                                    &ctx.host,
+                                    ctx.mic
+                                        .as_ref()
+                                        .and_then(|m| m.resolved_device_id.as_deref()),
+                                    false,
+                                )
+                            {
+                                continue;
+                            }
                             match open_and_bind_mic(
                                 &ctx.host,
                                 &mut ctx.session,
@@ -715,9 +723,32 @@ fn run_worker(mut ctx: WorkerContext) {
                     }
                     EngineDeviceDirection::Output => {
                         playback_reopen = None;
-                        if ctx.playback.is_some()
+                        if matches!(ctx.lifecycle, EngineLifecycleState::Standby)
+                            && !ctx.session.has_active_cue_audio()
+                        {
+                            if let Some(mut old) = ctx.playback.take() {
+                                let _ = old.port.stop();
+                                playback_healthy = false;
+                                pending_render.clear();
+                                pending_offset = 0;
+                                standby_idle_since = None;
+                                force_telemetry = true;
+                            }
+                        } else if ctx.playback.is_some()
                             || matches!(ctx.lifecycle, EngineLifecycleState::Active { .. })
                         {
+                            if playback_healthy
+                                && ctx.session.settings().output_device_id.is_none()
+                                && is_default_device_unchanged(
+                                    &ctx.host,
+                                    ctx.playback
+                                        .as_ref()
+                                        .and_then(|p| p.resolved_device_id.as_deref()),
+                                    true,
+                                )
+                            {
+                                continue;
+                            }
                             match open_and_bind_playback(
                                 &ctx.host,
                                 &mut ctx.session,
@@ -741,6 +772,14 @@ fn run_worker(mut ctx: WorkerContext) {
                                     }
                                 }
                                 Err(err) => {
+                                    if (!playback_healthy || ctx.playback.is_none())
+                                        && matches!(
+                                            ctx.lifecycle,
+                                            EngineLifecycleState::Active { .. }
+                                        )
+                                    {
+                                        playback_reopen = Some(DeviceReopenState::schedule_first());
+                                    }
                                     last_error = Some(err.clone());
                                     emit_event(&ctx.sink, EngineEvent::Error(err));
                                 }
@@ -748,7 +787,36 @@ fn run_worker(mut ctx: WorkerContext) {
                             force_telemetry = true;
                         }
                     }
-                    EngineDeviceDirection::DesktopLoopback => {}
+                    EngineDeviceDirection::DesktopLoopback => {
+                        if matches!(
+                            desktop_target,
+                            Some(DesktopCaptureTarget::SystemLoopback {
+                                output_device_id: None
+                            })
+                        ) && desktop.is_some()
+                            && !is_default_device_unchanged(
+                                &ctx.host,
+                                desktop
+                                    .as_ref()
+                                    .and_then(|d| d.resolved_device_id.as_deref()),
+                                true,
+                            )
+                            && let Ok(new_handle) = open_and_bind_desktop(
+                                &ctx.host,
+                                &mut ctx.session,
+                                DesktopCaptureTarget::SystemLoopback {
+                                    output_device_id: None,
+                                },
+                                desktop_domain,
+                                &mut desktop_read_buf,
+                            )
+                        {
+                            if let Some(mut old) = desktop.replace(new_handle) {
+                                let _ = old.port.stop();
+                            }
+                            force_telemetry = true;
+                        }
+                    }
                 },
             }
         }
@@ -875,31 +943,68 @@ fn run_worker(mut ctx: WorkerContext) {
 
         // 4. Read available microphone frames and emit encoded voice packets.
         let mut mic_lost_reason: Option<String> = None;
+        let mut mic_stream_invalidated = false;
         if mic_healthy && let Some(mic) = ctx.mic.as_mut() {
-            match mic.port.read_into(&mut mic_read_buf) {
-                Ok(Some(read)) => {
-                    did_work = true;
-                    let samples =
-                        read.frames.get() as usize * usize::from(mic.port.format().channels());
-                    if let Err(err) =
-                        ctx.session
-                            .process_mic_capture(&mic_read_buf[..samples], |pkt| {
-                                emit_outbound(pkt, &ctx.sink, &ctx.outbound_tx);
-                            })
-                    {
-                        ctx.session.clear_capture_activity();
-                        let msg = err.to_string();
-                        if last_error.as_deref() != Some(msg.as_str()) {
-                            emit_event(&ctx.sink, EngineEvent::Error(msg.clone()));
+            let port_snap = mic.telemetry.snapshot();
+            if port_snap.error_code == PORT_ERROR_STREAM_INVALIDATED {
+                mic_stream_invalidated = true;
+            } else {
+                match mic.port.read_into(&mut mic_read_buf) {
+                    Ok(Some(read)) => {
+                        did_work = true;
+                        let samples =
+                            read.frames.get() as usize * usize::from(mic.port.format().channels());
+                        if let Err(err) =
+                            ctx.session
+                                .process_mic_capture(&mic_read_buf[..samples], |pkt| {
+                                    emit_outbound(pkt, &ctx.sink, &ctx.outbound_tx);
+                                })
+                        {
+                            ctx.session.clear_capture_activity();
+                            let msg = err.to_string();
+                            if last_error.as_deref() != Some(msg.as_str()) {
+                                emit_event(&ctx.sink, EngineEvent::Error(msg.clone()));
+                            }
+                            last_error = Some(msg);
+                            force_telemetry = true;
                         }
-                        last_error = Some(msg);
-                        force_telemetry = true;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if mic.telemetry.snapshot().error_code == PORT_ERROR_STREAM_INVALIDATED {
+                            mic_stream_invalidated = true;
+                        } else {
+                            mic_lost_reason = Some(err.to_string());
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    mic_lost_reason = Some(err.to_string());
+            }
+        }
+        if mic_stream_invalidated {
+            if ctx.session.settings().input_device_id.is_none()
+                && matches!(ctx.lifecycle, EngineLifecycleState::Active { .. })
+            {
+                if let Some(mut dead) = ctx.mic.take() {
+                    let _ = dead.port.stop();
                 }
+                match open_and_bind_mic(&ctx.host, &mut ctx.session, mic_domain, &mut mic_read_buf)
+                {
+                    Ok(new_mic) => {
+                        ctx.mic = Some(new_mic);
+                        mic_healthy = true;
+                        mic_reopen = None;
+                        did_work = true;
+                        if playback_healthy {
+                            last_error = None;
+                        }
+                        force_telemetry = true;
+                    }
+                    Err(err) => {
+                        mic_lost_reason = Some(err);
+                    }
+                }
+            } else {
+                mic_lost_reason = Some("microphone stream invalidated".into());
             }
         }
         if let Some(reason) = mic_lost_reason {
@@ -924,31 +1029,73 @@ fn run_worker(mut ctx: WorkerContext) {
 
         // 5. Read available desktop loopback frames and emit encoded desktop packets.
         let mut desktop_failed_reason: Option<String> = None;
+        let mut desktop_stream_invalidated = false;
         if let Some(desk) = desktop.as_mut() {
-            match desk.port.read_into(&mut desktop_read_buf) {
-                Ok(Some(read)) => {
-                    did_work = true;
-                    let samples =
-                        read.frames.get() as usize * usize::from(desk.port.format().channels());
-                    if let Err(err) =
-                        ctx.session
-                            .process_desktop_capture(&desktop_read_buf[..samples], |pkt| {
+            if desk.telemetry.snapshot().error_code == PORT_ERROR_STREAM_INVALIDATED {
+                desktop_stream_invalidated = true;
+            } else {
+                match desk.port.read_into(&mut desktop_read_buf) {
+                    Ok(Some(read)) => {
+                        did_work = true;
+                        let samples =
+                            read.frames.get() as usize * usize::from(desk.port.format().channels());
+                        if let Err(err) = ctx.session.process_desktop_capture(
+                            &desktop_read_buf[..samples],
+                            |pkt| {
                                 emit_outbound(pkt, &ctx.sink, &ctx.outbound_tx);
-                            })
-                    {
-                        last_error = Some(err.to_string());
+                            },
+                        ) {
+                            last_error = Some(err.to_string());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if desk.telemetry.snapshot().error_code == PORT_ERROR_STREAM_INVALIDATED {
+                            desktop_stream_invalidated = true;
+                        } else {
+                            desktop_failed_reason = Some(err.to_string());
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    desktop_failed_reason = Some(err.to_string());
+            }
+        }
+        if desktop_stream_invalidated {
+            if matches!(
+                desktop_target,
+                Some(DesktopCaptureTarget::SystemLoopback {
+                    output_device_id: None
+                })
+            ) {
+                if let Some(mut old) = desktop.take() {
+                    let _ = old.port.stop();
                 }
+                match open_and_bind_desktop(
+                    &ctx.host,
+                    &mut ctx.session,
+                    DesktopCaptureTarget::SystemLoopback {
+                        output_device_id: None,
+                    },
+                    desktop_domain,
+                    &mut desktop_read_buf,
+                ) {
+                    Ok(new_handle) => {
+                        desktop = Some(new_handle);
+                        did_work = true;
+                        force_telemetry = true;
+                    }
+                    Err(err) => {
+                        desktop_failed_reason = Some(err);
+                    }
+                }
+            } else {
+                desktop_failed_reason = Some("desktop audio capture stream invalidated".into());
             }
         }
         if let Some(reason) = desktop_failed_reason {
             if let Some(mut old) = desktop.take() {
                 let _ = old.port.stop();
             }
+            desktop_target = None;
             if let Ok(tail) = ctx.session.stop_desktop_capture() {
                 for pkt in tail {
                     emit_outbound(pkt, &ctx.sink, &ctx.outbound_tx);
@@ -967,9 +1114,12 @@ fn run_worker(mut ctx: WorkerContext) {
         // 6. Pace playback rendering around the prebuffer watermark (20..30 ms) rather than
         //    stuffing the entire 80 ms ring, minimizing latency and keeping AEC delay accurate.
         let mut playback_lost_reason: Option<String> = None;
+        let mut playback_stream_invalidated = false;
         if playback_healthy && let Some(play) = ctx.playback.as_mut() {
             let port_snap = play.telemetry.snapshot();
-            if port_snap.error_code != 0 || port_snap.stopped {
+            if port_snap.error_code == PORT_ERROR_STREAM_INVALIDATED {
+                playback_stream_invalidated = true;
+            } else if port_snap.error_code != 0 || port_snap.stopped {
                 // Detect callback-side stream failure even when the playback ring is full and
                 // stalled (meaning `queued_frames > low_water_frames` would otherwise skip writes).
                 playback_lost_reason = Some(format!(
@@ -981,7 +1131,10 @@ fn run_worker(mut ctx: WorkerContext) {
             let out_channels = usize::from(out_fmt.channels());
             let low_water_frames =
                 u64::from(out_fmt.sample_rate_hz()) * u64::from(PLAYBACK_PREBUFFER_MS) / 1_000;
-            if playback_lost_reason.is_none() && pending_offset < pending_render.len() {
+            if !playback_stream_invalidated
+                && playback_lost_reason.is_none()
+                && pending_offset < pending_render.len()
+            {
                 match play.port.write(&pending_render[pending_offset..]) {
                     Ok(written) => {
                         let written_samples = written.get() as usize * out_channels;
@@ -995,7 +1148,11 @@ fn run_worker(mut ctx: WorkerContext) {
                         }
                     }
                     Err(err) => {
-                        playback_lost_reason = Some(err.to_string());
+                        if play.telemetry.snapshot().error_code == PORT_ERROR_STREAM_INVALIDATED {
+                            playback_stream_invalidated = true;
+                        } else {
+                            playback_lost_reason = Some(err.to_string());
+                        }
                     }
                 }
             }
@@ -1003,7 +1160,8 @@ fn run_worker(mut ctx: WorkerContext) {
                 EngineLifecycleState::Active { .. } => true,
                 EngineLifecycleState::Standby => ctx.session.has_active_cue_audio(),
             };
-            if playback_lost_reason.is_none()
+            if !playback_stream_invalidated
+                && playback_lost_reason.is_none()
                 && playback_healthy
                 && should_render_more
                 && pending_offset >= pending_render.len()
@@ -1024,11 +1182,62 @@ fn run_worker(mut ctx: WorkerContext) {
                             }
                         }
                         Err(err) => {
-                            playback_lost_reason = Some(err.to_string());
+                            if play.telemetry.snapshot().error_code == PORT_ERROR_STREAM_INVALIDATED
+                            {
+                                playback_stream_invalidated = true;
+                            } else {
+                                playback_lost_reason = Some(err.to_string());
+                            }
                         }
                     },
                     Err(err) => last_error = Some(err.to_string()),
                 }
+            }
+        }
+        if playback_stream_invalidated {
+            if ctx.session.settings().output_device_id.is_none() {
+                if let Some(mut dead) = ctx.playback.take() {
+                    let _ = dead.port.stop();
+                }
+                pending_render.clear();
+                pending_offset = 0;
+                if matches!(ctx.lifecycle, EngineLifecycleState::Standby)
+                    && !ctx.session.has_active_cue_audio()
+                {
+                    playback_healthy = false;
+                    standby_idle_since = None;
+                    force_telemetry = true;
+                } else {
+                    match open_and_bind_playback(
+                        &ctx.host,
+                        &mut ctx.session,
+                        &mut render_buf,
+                        &mut ref_read_buf,
+                        &mut pending_render,
+                        &mut pending_offset,
+                    ) {
+                        Ok(new_out) => {
+                            ctx.playback = Some(new_out);
+                            playback_healthy = true;
+                            playback_reopen = None;
+                            did_work = true;
+                            if mic_healthy
+                                || matches!(
+                                    ctx.lifecycle,
+                                    EngineLifecycleState::Active { listen_only: true }
+                                )
+                            {
+                                last_error = None;
+                            }
+                            force_telemetry = true;
+                        }
+                        Err(err) => {
+                            playback_lost_reason = Some(err);
+                        }
+                    }
+                }
+            } else {
+                playback_lost_reason = Some("audio playback stream invalidated".into());
             }
         }
         if let Some(reason) = playback_lost_reason {
@@ -1247,6 +1456,36 @@ fn notify_worker(wakeup: &(Mutex<u64>, Condvar)) {
 
 fn elapsed_ns(origin: Instant) -> u64 {
     origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn is_default_device_unchanged(
+    host: &Arc<dyn AudioHost>,
+    current_resolved: Option<&str>,
+    output: bool,
+) -> bool {
+    let Some(current) = current_resolved else {
+        return false;
+    };
+    host.default_device_id(output).as_deref() == Some(current)
+}
+
+fn open_and_bind_desktop(
+    host: &Arc<dyn AudioHost>,
+    session: &mut VoiceSessionCore,
+    target: DesktopCaptureTarget,
+    desktop_domain: ClockDomain,
+    desktop_read_buf: &mut Vec<f32>,
+) -> Result<CaptureHandle, String> {
+    let preferred = AudioFormat::new(PREFERRED_RATE_HZ, ChannelLayout::Stereo).expect("valid");
+    let mut handle = open_desktop_stream(host, target, preferred, desktop_domain)
+        .map_err(|err| err.to_string())?;
+    let fmt = handle.port.format();
+    if let Err(err) = session.start_desktop_capture(fmt) {
+        let _ = handle.port.stop();
+        return Err(err.to_string());
+    }
+    desktop_read_buf.resize(block_samples(fmt, 20), 0.0);
+    Ok(handle)
 }
 
 fn open_desktop_stream(

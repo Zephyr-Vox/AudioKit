@@ -78,6 +78,15 @@ pub struct PortSnapshot {
     pub stopped: bool,
 }
 
+/// Port error code reported when OS audio permissions are denied.
+pub const PORT_ERROR_PERMISSION_DENIED: u8 = 1;
+/// Port error code reported when the audio hardware endpoint is unavailable or unplugged.
+pub const PORT_ERROR_DEVICE_UNAVAILABLE: u8 = 2;
+/// Port error code reported for unclassified native audio backend failures.
+pub const PORT_ERROR_BACKEND: u8 = 3;
+/// Port error code reported when an active stream is invalidated (e.g., OS default device switched).
+pub const PORT_ERROR_STREAM_INVALIDATED: u8 = 4;
+
 /// Atomic callback counters and stop/error signals; contains no locks or owned errors.
 #[derive(Default)]
 pub struct PortTelemetry {

@@ -2066,3 +2066,182 @@ fn remote_voice_levels_track_post_gain_loudness_and_omit_muted_or_desktop_source
         "removing source should drop its cached level immediately"
     );
 }
+
+#[test]
+fn default_device_stream_invalidation_hot_reopens_silently_and_deduplicates_reopen_command() {
+    use audiokit::ClockDomain;
+    use audiokit_engine::{
+        DesktopCaptureTarget, EngineDeviceDirection, EngineEvent, EngineEventSink,
+    };
+    use audiokit_platform::host::{AudioHost, CaptureHandle, PlaybackHandle};
+    use audiokit_platform::ports::PORT_ERROR_STREAM_INVALIDATED;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct SwitchableDefaultHost {
+        inner: VirtualAudioHost,
+        default_input: Mutex<String>,
+        default_output: Mutex<String>,
+        mic_opens: AtomicUsize,
+        playback_opens: AtomicUsize,
+    }
+
+    impl AudioHost for SwitchableDefaultHost {
+        fn list_devices(
+            &self,
+        ) -> Result<Vec<audiokit_engine::DeviceDescriptor>, audiokit_engine::AudioHostError>
+        {
+            self.inner.list_devices()
+        }
+
+        fn default_device_id(&self, output: bool) -> Option<String> {
+            let guard = if output {
+                self.default_output.lock().unwrap()
+            } else {
+                self.default_input.lock().unwrap()
+            };
+            Some(guard.clone())
+        }
+
+        fn desktop_capabilities(&self) -> audiokit_engine::DesktopCaptureCapabilities {
+            self.inner.desktop_capabilities()
+        }
+
+        fn open_microphone(
+            &self,
+            device_id: Option<&str>,
+            preferred: AudioFormat,
+            queue_ms: u16,
+            domain: ClockDomain,
+        ) -> Result<CaptureHandle, audiokit_engine::AudioHostError> {
+            self.mic_opens.fetch_add(1, Ordering::SeqCst);
+            let mut handle = self
+                .inner
+                .open_microphone(device_id, preferred, queue_ms, domain)?;
+            handle.resolved_device_id = device_id
+                .map(str::to_owned)
+                .or_else(|| self.default_device_id(false));
+            Ok(handle)
+        }
+
+        fn open_playback(
+            &self,
+            device_id: Option<&str>,
+            preferred: AudioFormat,
+            queue_ms: u16,
+            prebuffer_ms: u16,
+        ) -> Result<PlaybackHandle, audiokit_engine::AudioHostError> {
+            self.playback_opens.fetch_add(1, Ordering::SeqCst);
+            let mut handle =
+                self.inner
+                    .open_playback(device_id, preferred, queue_ms, prebuffer_ms)?;
+            handle.resolved_device_id = device_id
+                .map(str::to_owned)
+                .or_else(|| self.default_device_id(true));
+            Ok(handle)
+        }
+
+        fn open_desktop_capture(
+            &self,
+            target: DesktopCaptureTarget,
+            preferred: AudioFormat,
+            queue_ms: u16,
+            domain: ClockDomain,
+        ) -> Result<CaptureHandle, audiokit_engine::AudioHostError> {
+            self.inner
+                .open_desktop_capture(target, preferred, queue_ms, domain)
+        }
+    }
+
+    struct CaptureEvents {
+        events: Mutex<Vec<EngineEvent>>,
+    }
+    impl EngineEventSink for CaptureEvents {
+        fn on_event(&self, event: EngineEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    let host = Arc::new(SwitchableDefaultHost {
+        inner: VirtualAudioHost::new(),
+        default_input: Mutex::new("wasapi:mic-a".into()),
+        default_output: Mutex::new("wasapi:spk-a".into()),
+        mic_opens: AtomicUsize::new(0),
+        playback_opens: AtomicUsize::new(0),
+    });
+    let sink = Arc::new(CaptureEvents {
+        events: Mutex::new(Vec::new()),
+    });
+
+    let engine = AudioEngine::start_with_host_and_sink(
+        host.clone(),
+        EngineAudioSettings::default(),
+        Some(sink.clone()),
+    )
+    .expect("start active engine");
+    assert_eq!(host.mic_opens.load(Ordering::SeqCst), 1);
+    assert_eq!(host.playback_opens.load(Ordering::SeqCst), 1);
+
+    let mic_ingress_a = host.inner.take_mic_ingress().expect("initial mic ingress");
+    let play_egress_a = host
+        .inner
+        .take_playback_egress()
+        .expect("initial playback egress");
+
+    // Simulate Windows default output + input switching to B and CPAL invalidating both streams.
+    *host.default_input.lock().unwrap() = "wasapi:mic-b".into();
+    *host.default_output.lock().unwrap() = "wasapi:spk-b".into();
+    mic_ingress_a
+        .telemetry()
+        .fail(PORT_ERROR_STREAM_INVALIDATED);
+    play_egress_a
+        .telemetry()
+        .fail(PORT_ERROR_STREAM_INVALIDATED);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if host.mic_opens.load(Ordering::SeqCst) >= 2
+            && host.playback_opens.load(Ordering::SeqCst) >= 2
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(host.mic_opens.load(Ordering::SeqCst), 2);
+    assert_eq!(host.playback_opens.load(Ordering::SeqCst), 2);
+
+    // No scary DeviceLost warning should be emitted for clean default-device switches.
+    let device_lost_count = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::DeviceLost { .. }))
+        .count();
+    assert_eq!(
+        device_lost_count, 0,
+        "stream invalidation on default device should hot-reopen silently without DeviceLost"
+    );
+
+    // A follow-up ReopenDevice command while already on `mic-b` / `spk-b` must be a no-op.
+    assert!(engine.send_command(EngineCommand::ReopenDevice(EngineDeviceDirection::Input)));
+    assert!(engine.send_command(EngineCommand::ReopenDevice(EngineDeviceDirection::Output)));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(host.mic_opens.load(Ordering::SeqCst), 2);
+    assert_eq!(host.playback_opens.load(Ordering::SeqCst), 2);
+
+    // When the OS default changes again (e.g., detected by Windows watcher) to `spk-c`,
+    // ReopenDevice must switch to `spk-c`.
+    *host.default_output.lock().unwrap() = "wasapi:spk-c".into();
+    assert!(engine.send_command(EngineCommand::ReopenDevice(EngineDeviceDirection::Output)));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if host.playback_opens.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(host.playback_opens.load(Ordering::SeqCst), 3);
+
+    drop(engine);
+}

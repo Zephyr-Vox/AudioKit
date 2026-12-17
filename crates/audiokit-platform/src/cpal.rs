@@ -64,6 +64,16 @@ pub enum NativeAudioError {
 /// Stable, serializable description of one native audio endpoint (unified with [`crate::host::DeviceDescriptor`]).
 pub type AudioDeviceInfo = crate::host::DeviceDescriptor;
 
+/// Returns the current OS default endpoint identifier for `direction`, if available.
+pub fn default_device_id(direction: DeviceDirection) -> Option<String> {
+    let host = cpal::default_host();
+    let device = match direction {
+        DeviceDirection::Input => host.default_input_device()?,
+        DeviceDirection::Output => host.default_output_device()?,
+    };
+    device.id().ok().map(|id| id.to_string())
+}
+
 /// Lists devices from the default platform audio host.
 pub fn list_devices() -> Result<Vec<AudioDeviceInfo>, NativeAudioError> {
     let host = cpal::default_host();
@@ -229,9 +239,10 @@ fn fail_callback(error: cpal::Error, telemetry: &PortTelemetry) {
         return;
     }
     let code = match error.kind() {
-        cpal::ErrorKind::PermissionDenied => 1,
-        cpal::ErrorKind::DeviceNotAvailable => 2,
-        _ => 3,
+        cpal::ErrorKind::PermissionDenied => ports::PORT_ERROR_PERMISSION_DENIED,
+        cpal::ErrorKind::DeviceNotAvailable => ports::PORT_ERROR_DEVICE_UNAVAILABLE,
+        cpal::ErrorKind::StreamInvalidated => ports::PORT_ERROR_STREAM_INVALIDATED,
+        _ => ports::PORT_ERROR_BACKEND,
     };
     telemetry.fail(code);
 }
@@ -304,6 +315,7 @@ pub struct CpalCapture {
     stream: Option<cpal::Stream>,
     adapter: CapturePortAdapter,
     telemetry: Arc<PortTelemetry>,
+    resolved_device_id: Option<String>,
     origin: Instant,
 }
 impl CpalCapture {
@@ -323,6 +335,7 @@ impl CpalCapture {
             ));
         }
         let device = resolve_device(direction, selected)?;
+        let resolved_device_id = device.id().ok().map(|id| id.to_string());
         let supported = choose_config(&device, direction, preferred)?;
         let sample_format = supported.sample_format();
         let config = supported.config();
@@ -374,12 +387,17 @@ impl CpalCapture {
             stream: Some(stream),
             adapter: CapturePortAdapter::new(reader, domain),
             telemetry,
+            resolved_device_id,
             origin,
         })
     }
     /// Returns PCM-free atomic health and native error categories.
     pub fn telemetry(&self) -> Arc<PortTelemetry> {
         Arc::clone(&self.telemetry)
+    }
+    /// Returns the concrete OS endpoint identifier resolved when opening this stream, if known.
+    pub fn resolved_device_id(&self) -> Option<&str> {
+        self.resolved_device_id.as_deref()
     }
     /// Returns the native capture format without a packet-duration restriction.
     pub fn native_format(&self) -> AudioFormat {
@@ -428,6 +446,7 @@ pub struct CpalPlayback {
     writer: FrameWriter,
     reference: Option<FrameReader>,
     telemetry: Arc<PortTelemetry>,
+    resolved_device_id: Option<String>,
 }
 impl CpalPlayback {
     /// Opens a device using millisecond queue/prebuffer settings; neither is tied to ptime.
@@ -443,6 +462,7 @@ impl CpalPlayback {
             ));
         }
         let device = resolve_device(DeviceDirection::Output, selected)?;
+        let resolved_device_id = device.id().ok().map(|id| id.to_string());
         let supported = choose_config(&device, DeviceDirection::Output, preferred)?;
         let sample_format = supported.sample_format();
         let config = supported.config();
@@ -496,6 +516,7 @@ impl CpalPlayback {
             writer,
             reference: Some(reference),
             telemetry,
+            resolved_device_id,
         })
     }
     /// Takes the actual-presented reference once for an independent AEC worker.
@@ -505,6 +526,10 @@ impl CpalPlayback {
     /// Returns PCM-free backend health and sample/drop accounting.
     pub fn telemetry(&self) -> Arc<PortTelemetry> {
         Arc::clone(&self.telemetry)
+    }
+    /// Returns the concrete OS endpoint identifier resolved when opening this stream, if known.
+    pub fn resolved_device_id(&self) -> Option<&str> {
+        self.resolved_device_id.as_deref()
     }
     /// Returns native queue depth, in per-channel frames.
     pub fn queued_frames(&self) -> usize {

@@ -107,6 +107,8 @@ pub struct CaptureHandle {
     pub port: Box<dyn CapturePort>,
     /// Lock-free atomic callback/port telemetry.
     pub telemetry: Arc<PortTelemetry>,
+    /// Concrete OS endpoint identifier resolved when opening this stream, if known.
+    pub resolved_device_id: Option<String>,
 }
 
 /// Opened playback port paired with its actual-consumed AEC reference stream and telemetry.
@@ -117,12 +119,27 @@ pub struct PlaybackHandle {
     pub reference: Option<FrameReader>,
     /// Lock-free atomic callback/port telemetry.
     pub telemetry: Arc<PortTelemetry>,
+    /// Concrete OS endpoint identifier resolved when opening this stream, if known.
+    pub resolved_device_id: Option<String>,
 }
 
 /// Platform-agnostic factory for audio device enumeration and stream creation.
 pub trait AudioHost: Send + Sync {
     /// Enumerates currently available input and output audio endpoints.
     fn list_devices(&self) -> Result<Vec<DeviceDescriptor>, AudioHostError>;
+
+    /// Returns the current system default endpoint ID (`output = true` for playback, `false` for
+    /// microphone input), if available.
+    fn default_device_id(&self, output: bool) -> Option<String> {
+        self.list_devices().ok()?.into_iter().find_map(|d| {
+            let is_default = if output {
+                d.default_output
+            } else {
+                d.default_input
+            };
+            is_default.then_some(d.id)
+        })
+    }
 
     /// Reports desktop audio loopback support for this host/OS.
     fn desktop_capabilities(&self) -> DesktopCaptureCapabilities;
@@ -170,6 +187,23 @@ impl AudioHost for NativeAudioHost {
             Err(AudioHostError::UnsupportedPlatform(
                 "audiokit-platform built without `native-cpal` feature".into(),
             ))
+        }
+    }
+
+    fn default_device_id(&self, output: bool) -> Option<String> {
+        #[cfg(feature = "native-cpal")]
+        {
+            let dir = if output {
+                crate::cpal::DeviceDirection::Output
+            } else {
+                crate::cpal::DeviceDirection::Input
+            };
+            crate::cpal::default_device_id(dir)
+        }
+        #[cfg(not(feature = "native-cpal"))]
+        {
+            let _ = output;
+            None
         }
     }
 
@@ -241,9 +275,11 @@ impl AudioHost for NativeAudioHost {
                 domain,
             )?;
             let telemetry = capture.telemetry();
+            let resolved_device_id = capture.resolved_device_id().map(str::to_owned);
             Ok(CaptureHandle {
                 port: Box::new(capture),
                 telemetry,
+                resolved_device_id,
             })
         }
         #[cfg(not(feature = "native-cpal"))]
@@ -268,10 +304,12 @@ impl AudioHost for NativeAudioHost {
                 crate::cpal::CpalPlayback::open(device_id, preferred, queue_ms, prebuffer_ms)?;
             let reference = playback.take_reference();
             let telemetry = playback.telemetry();
+            let resolved_device_id = playback.resolved_device_id().map(str::to_owned);
             Ok(PlaybackHandle {
                 port: Box::new(playback),
                 reference,
                 telemetry,
+                resolved_device_id,
             })
         }
         #[cfg(not(feature = "native-cpal"))]
@@ -302,9 +340,11 @@ impl AudioHost for NativeAudioHost {
                         domain,
                     )?;
                     let telemetry = capture.telemetry();
+                    let resolved_device_id = capture.resolved_device_id().map(str::to_owned);
                     Ok(CaptureHandle {
                         port: Box::new(capture),
                         telemetry,
+                        resolved_device_id,
                     })
                 }
                 #[cfg(not(all(windows, feature = "native-cpal")))]
@@ -332,6 +372,7 @@ impl AudioHost for NativeAudioHost {
                     Ok(CaptureHandle {
                         port: Box::new(capture),
                         telemetry,
+                        resolved_device_id: None,
                     })
                 }
                 #[cfg(not(all(windows, feature = "windows-process-loopback")))]
@@ -510,6 +551,9 @@ impl AudioHost for VirtualAudioHost {
         Ok(CaptureHandle {
             port: Box::new(VirtualCapturePort::new(reader, domain)),
             telemetry,
+            resolved_device_id: _device_id
+                .map(str::to_owned)
+                .or_else(|| self.default_device_id(false)),
         })
     }
 
@@ -536,6 +580,9 @@ impl AudioHost for VirtualAudioHost {
             port: Box::new(VirtualPlaybackPort::new(writer)),
             reference: Some(reference),
             telemetry,
+            resolved_device_id: _device_id
+                .map(str::to_owned)
+                .or_else(|| self.default_device_id(true)),
         })
     }
 
@@ -559,6 +606,12 @@ impl AudioHost for VirtualAudioHost {
         Ok(CaptureHandle {
             port: Box::new(VirtualCapturePort::new(reader, domain)),
             telemetry,
+            resolved_device_id: match &_target {
+                DesktopCaptureTarget::SystemLoopback { output_device_id } => output_device_id
+                    .clone()
+                    .or_else(|| self.default_device_id(true)),
+                DesktopCaptureTarget::ProcessTree { .. } => None,
+            },
         })
     }
 }
