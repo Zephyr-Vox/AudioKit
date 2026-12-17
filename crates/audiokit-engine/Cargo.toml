@@ -14,6 +14,8 @@ windows-process-loopback = ["native", "audiokit-platform/windows-process-loopbac
 [dependencies]
 audiokit = { path = "../audiokit" }
 audiokit-codec-opus = { path = "../audiokit-codec-opus" }
+audiokit-processing-deepfilter = { path = "../audiokit-processing-deepfilter" }
+audiokit-processing-rnnoise = { path = "../audiokit-processing-rnnoise" }
 audiokit-processing-sonora = { path = "../audiokit-processing-sonora" }
 audiokit-platform = { path = "../audiokit-platform" }
 serde.workspace = true

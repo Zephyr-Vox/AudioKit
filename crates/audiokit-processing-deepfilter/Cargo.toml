@@ -1,0 +1,15 @@
+[package]
+name = "audiokit-processing-deepfilter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust DeepFilterNet3 (deep-filter-rt / tract) neural noise suppression backend for AudioKit"
+
+[dependencies]
+audiokit = { path = "../audiokit", default-features = false }
+deep-filter-rt.workspace = true
+ndarray.workspace = true
+
+[lints]
+workspace = true

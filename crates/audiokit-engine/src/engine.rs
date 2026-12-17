@@ -800,12 +800,8 @@ fn run_worker(mut ctx: WorkerContext) {
                 && now >= retry.next_at
             {
                 did_work = true;
-                match open_and_bind_mic(
-                    &ctx.host,
-                    &mut ctx.session,
-                    mic_domain,
-                    &mut mic_read_buf,
-                ) {
+                match open_and_bind_mic(&ctx.host, &mut ctx.session, mic_domain, &mut mic_read_buf)
+                {
                     Ok(new_mic) => {
                         if let Some(mut old) = ctx.mic.replace(new_mic) {
                             let _ = old.port.stop();

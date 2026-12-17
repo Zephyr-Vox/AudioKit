@@ -51,6 +51,7 @@ fn voice_session_ptt_mute_gating_suppresses_idle_packets_and_tracks_speaking_tel
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -138,6 +139,7 @@ fn deafen_mutes_remote_audio_while_ui_sound_cues_continue_playing_without_clippi
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -425,6 +427,7 @@ fn mic_vad_runs_after_sonora_hpf_and_mute_skips_opus_encoding() {
             high_pass_filter: true,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -463,6 +466,7 @@ fn mic_vad_runs_after_sonora_hpf_and_mute_skips_opus_encoding() {
             high_pass_filter: true,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -505,6 +509,7 @@ fn mic_gate_close_flushes_fade_out_tail_cleanly() {
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -556,6 +561,7 @@ fn live_engine_handles_external_epoch_inbound_arrival_timestamps() {
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -810,6 +816,7 @@ fn standby_lifecycle_push_sink_lazy_cue_server_mute_and_stream_kind_telemetry() 
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1213,6 +1220,7 @@ fn update_settings_and_ptt_release_immediately_clear_local_speaking_without_capt
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1270,6 +1278,7 @@ fn mic_device_lost_immediately_clears_local_speaking_and_emits_telemetry() {
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1345,6 +1354,7 @@ fn hybrid_rnn_vad_rejects_stationary_room_noise_and_detects_voiced_speech() {
             high_pass_filter: true,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1441,6 +1451,7 @@ fn remove_remote_source_preserves_local_mute_and_gain_across_rejoin() {
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1577,6 +1588,7 @@ fn playback_reference_44100_sinc_overshoot_clamps_for_sonora_aec() {
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1618,6 +1630,7 @@ fn mic_and_playback_auto_recover_after_mid_call_device_lost() {
             high_pass_filter: false,
             agc_enabled: false,
             adaptive_gain: false,
+            ..VoiceDspSettings::default()
         },
         ..EngineAudioSettings::default()
     };
@@ -1844,4 +1857,109 @@ fn reopen_device_command_recovers_listen_only_and_standby_cue_recovers_failed_pl
     );
     assert!(host.inner.take_mic_ingress().is_some());
     engine.stop();
+}
+
+#[test]
+fn ai_noise_suppression_modes_enforce_mutual_exclusion_and_hot_switch() {
+    use audiokit_engine::AiNoiseSuppressionMode;
+
+    // 1. Engine-level mutual exclusion guard: enabling AI NS forces Sonora NS Off even if a raw
+    //    caller sets both simultaneously.
+    let conflicted = VoiceDspSettings {
+        aec_enabled: true,
+        noise_suppression: NoiseSuppressionMode::VeryHigh,
+        ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+        high_pass_filter: true,
+        agc_enabled: false,
+        adaptive_gain: false,
+    };
+    assert_eq!(
+        conflicted.effective_sonora_noise_suppression(),
+        NoiseSuppressionMode::Off
+    );
+    assert_eq!(
+        conflicted.to_sonora_options().noise_suppression,
+        NoiseSuppressionMode::Off
+    );
+    assert!(!conflicted.sonora_is_bypass());
+    assert!(!conflicted.is_bypass());
+
+    // Standalone AI denoiser (all Sonora stages off) bypasses Sonora while keeping DSP active.
+    let rnnoise_only = VoiceDspSettings {
+        aec_enabled: false,
+        noise_suppression: NoiseSuppressionMode::High,
+        ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+        high_pass_filter: false,
+        agc_enabled: false,
+        adaptive_gain: false,
+    };
+    assert!(rnnoise_only.sonora_is_bypass());
+    assert!(!rnnoise_only.is_bypass());
+
+    // 2. Live VoiceSessionCore processing across standalone RNNoise -> chained RNNoise + AEC ->
+    //    chained DeepFilterNet3 + AEC -> Off hot-switch.
+    let mut settings = EngineAudioSettings {
+        input_mode: InputMode::AlwaysOn,
+        dsp: rnnoise_only,
+        ..EngineAudioSettings::default()
+    };
+    let mut session = VoiceSessionCore::new(mono_48k(), stereo_48k(), settings.clone()).unwrap();
+    let tone = sine(48_000, 1, 480, 440.0, 0.30);
+    let mut pkts = Vec::new();
+    for _ in 0..8 {
+        session
+            .process_mic_capture(&tone, |p| pkts.push(p))
+            .unwrap();
+    }
+    assert!(
+        pkts.len() >= 3,
+        "standalone RNNoise capture should emit encoded Opus packets"
+    );
+
+    // Switch to chained Sonora (AEC+HPF+AGC) + RNNoise and verify AEC render path works.
+    settings.dsp = VoiceDspSettings {
+        aec_enabled: true,
+        noise_suppression: NoiseSuppressionMode::High,
+        ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+        high_pass_filter: true,
+        agc_enabled: true,
+        adaptive_gain: true,
+    };
+    let outcome = session.update_settings(settings.clone()).unwrap();
+    assert!(outcome.rebuilt_mic_capture);
+    let ref_block = sine(48_000, 2, 480, 300.0, 0.20);
+    session.feed_playback_reference(&ref_block, 20).unwrap();
+    let before = pkts.len();
+    for _ in 0..6 {
+        session
+            .process_mic_capture(&tone, |p| pkts.push(p))
+            .unwrap();
+    }
+    assert!(pkts.len() > before);
+
+    // Hot-switch to DeepFilterNet3 chained with Sonora AEC.
+    settings.dsp.ai_noise_suppression = AiNoiseSuppressionMode::DeepFilterNet;
+    let outcome = session.update_settings(settings.clone()).unwrap();
+    assert!(outcome.rebuilt_mic_capture);
+    session.feed_playback_reference(&ref_block, 20).unwrap();
+    let before = pkts.len();
+    for _ in 0..6 {
+        session
+            .process_mic_capture(&tone, |p| pkts.push(p))
+            .unwrap();
+    }
+    assert!(pkts.len() > before);
+
+    // Hot-switch back to Off (traditional Sonora NS resumes cleanly).
+    settings.dsp.ai_noise_suppression = AiNoiseSuppressionMode::Off;
+    settings.dsp.noise_suppression = NoiseSuppressionMode::Moderate;
+    let outcome = session.update_settings(settings).unwrap();
+    assert!(outcome.rebuilt_mic_capture);
+    let before = pkts.len();
+    for _ in 0..6 {
+        session
+            .process_mic_capture(&tone, |p| pkts.push(p))
+            .unwrap();
+    }
+    assert!(pkts.len() > before);
 }

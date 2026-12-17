@@ -17,8 +17,8 @@ pub use audiokit_platform::host::{
     NativeAudioHost, VirtualAudioHost,
 };
 pub use config::{
-    EngineAudioSettings, EngineCommand, EngineDeviceDirection, EngineError, EngineEvent,
-    EngineEventSink, EngineLifecycleState, EngineTelemetry, InboundPacket, InputMode,
+    AiNoiseSuppressionMode, EngineAudioSettings, EngineCommand, EngineDeviceDirection, EngineError,
+    EngineEvent, EngineEventSink, EngineLifecycleState, EngineTelemetry, InboundPacket, InputMode,
     OutboundPacket, SoundCuePcm, VoiceDspSettings,
 };
 pub use engine::AudioEngine;

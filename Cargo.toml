@@ -2,6 +2,8 @@
 members = [
     "crates/audiokit",
     "crates/audiokit-processing-sonora",
+    "crates/audiokit-processing-rnnoise",
+    "crates/audiokit-processing-deepfilter",
     "crates/audiokit-codec-opus",
     "crates/audiokit-platform",
     "crates/audiokit-engine",
@@ -12,7 +14,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.96"
 license = "MIT"
 
 [workspace.dependencies]
@@ -22,6 +24,9 @@ thiserror = "2.0.21"
 sonora = "0.3.0"
 sonora-agc2 = "0.3.0"
 sonora-simd = "0.3.0"
+nnnoiseless = { version = "0.5.2", default-features = false }
+deep-filter-rt = "0.2.0"
+ndarray = "0.17"
 opus = "0.4.0"
 rubato = "5.1.1"
 audioadapter-buffers = "5.2.0"
