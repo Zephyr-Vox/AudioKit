@@ -1963,3 +1963,106 @@ fn ai_noise_suppression_modes_enforce_mutual_exclusion_and_hot_switch() {
     }
     assert!(pkts.len() > before);
 }
+
+#[test]
+fn remote_voice_levels_track_post_gain_loudness_and_omit_muted_or_desktop_sources() {
+    let tx_settings = EngineAudioSettings {
+        input_mode: InputMode::PushToTalk { active: true },
+        dsp: VoiceDspSettings {
+            aec_enabled: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            high_pass_filter: false,
+            agc_enabled: false,
+            adaptive_gain: false,
+            ..VoiceDspSettings::default()
+        },
+        ..EngineAudioSettings::default()
+    };
+    let mut sender = VoiceSessionCore::new(mono_48k(), stereo_48k(), tx_settings).unwrap();
+    let tone = sine(48_000, 1, 480, 440.0, 0.30);
+    let mut encoded = Vec::new();
+    for _ in 0..24 {
+        sender
+            .process_mic_capture(&tone, |pkt| encoded.push(pkt))
+            .unwrap();
+    }
+    assert!(encoded.len() >= 8);
+
+    let mut receiver =
+        VoiceSessionCore::new(mono_48k(), stereo_48k(), EngineAudioSettings::default()).unwrap();
+    let quiet_peer = remote_key(201, 1);
+    let loud_peer = remote_key(202, 1);
+    let muted_peer = remote_key(203, 1);
+    let desktop_peer = remote_key(204, 2);
+
+    receiver
+        .set_remote_source_gain(quiet_peer, 0.35, false)
+        .unwrap();
+    receiver
+        .set_remote_source_gain(loud_peer, 1.8, false)
+        .unwrap();
+    receiver
+        .set_remote_source_gain(muted_peer, 1.0, true)
+        .unwrap();
+
+    let mut render = vec![0.0_f32; 960];
+    for (idx, pkt) in encoded.iter().take(8).enumerate() {
+        let arrival = (idx as u64) * 20_000_000;
+        for (key, kind) in [
+            (quiet_peer, StreamKind::Voice),
+            (loud_peer, StreamKind::Voice),
+            (muted_peer, StreamKind::Voice),
+            (desktop_peer, StreamKind::Desktop),
+        ] {
+            receiver
+                .push_remote_packet(&InboundPacket {
+                    source: key,
+                    epoch: StreamEpoch(1),
+                    sequence: pkt.sequence,
+                    duration: pkt.duration,
+                    kind,
+                    arrival_ns: arrival,
+                    payload: pkt.payload.clone(),
+                })
+                .unwrap();
+        }
+        for sub in 0..2 {
+            receiver
+                .render_block(&mut render, arrival + sub * 10_000_000)
+                .unwrap();
+        }
+    }
+
+    let telemetry = receiver.telemetry();
+    let level_for = |key: SourceKey| -> Option<f32> {
+        telemetry
+            .remote_voice_levels
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, db)| db)
+    };
+    let quiet_db = level_for(quiet_peer).expect("quiet peer level");
+    let loud_db = level_for(loud_peer).expect("loud peer level");
+    assert!(
+        loud_db > quiet_db + 8.0,
+        "expected loud peer post-gain dBFS ({loud_db}) to exceed quiet peer ({quiet_db}) by >8 dB"
+    );
+    assert!(
+        level_for(muted_peer).is_none(),
+        "locally muted peer must be omitted from remote_voice_levels"
+    );
+    assert!(
+        level_for(desktop_peer).is_none(),
+        "desktop stream must not appear in remote_voice_levels"
+    );
+
+    receiver.remove_remote_source(loud_peer);
+    assert!(
+        receiver
+            .telemetry()
+            .remote_voice_levels
+            .iter()
+            .all(|&(k, _)| k != loud_peer),
+        "removing source should drop its cached level immediately"
+    );
+}

@@ -214,6 +214,7 @@ pub struct VoiceSessionCore {
     last_render_cpu_us: u64,
     active_remote_sources: Vec<SourceKey>,
     active_voice_sources: Vec<SourceKey>,
+    remote_voice_levels: Vec<(SourceKey, f32)>,
     active_desktop_sources: Vec<SourceKey>,
 }
 
@@ -290,6 +291,7 @@ impl VoiceSessionCore {
             last_render_cpu_us: 0,
             active_remote_sources: Vec::with_capacity(32),
             active_voice_sources: Vec::with_capacity(32),
+            remote_voice_levels: Vec::with_capacity(32),
             active_desktop_sources: Vec::with_capacity(8),
         })
     }
@@ -600,6 +602,7 @@ impl VoiceSessionCore {
         self.remote_kinds.clear();
         self.active_remote_sources.clear();
         self.active_voice_sources.clear();
+        self.remote_voice_levels.clear();
         self.active_desktop_sources.clear();
         self.clear_capture_activity();
         self.ref_fifo.clear();
@@ -668,6 +671,7 @@ impl VoiceSessionCore {
         self.receive.remove_source(key);
         self.active_remote_sources.retain(|&k| k != key);
         self.active_voice_sources.retain(|&k| k != key);
+        self.remote_voice_levels.retain(|&(k, _)| k != key);
         self.active_desktop_sources.retain(|&k| k != key);
     }
 
@@ -1030,14 +1034,26 @@ impl VoiceSessionCore {
         let cue_key = cue_source_key();
         self.active_remote_sources.clear();
         self.active_voice_sources.clear();
+        self.remote_voice_levels.clear();
         self.active_desktop_sources.clear();
         for src in &self.render_metrics.sources {
-            if src.active && src.key != cue_key {
+            if src.key == cue_key {
+                continue;
+            }
+            let kind = self.remote_kinds.get(&src.key).copied();
+            if src.active {
                 self.active_remote_sources.push(src.key);
-                match self.remote_kinds.get(&src.key).copied() {
+                match kind {
                     Some(StreamKind::Desktop) => self.active_desktop_sources.push(src.key),
                     _ => self.active_voice_sources.push(src.key),
                 }
+            }
+            if !matches!(kind, Some(StreamKind::Desktop))
+                && let Some(db) = src.envelope_dbfs
+                && db.is_finite()
+                && db > -90.0
+            {
+                self.remote_voice_levels.push((src.key, db as f32));
             }
         }
         self.last_render_cpu_us = started.elapsed().as_micros() as u64;
@@ -1069,6 +1085,7 @@ impl VoiceSessionCore {
             server_desktop_muted: self.server_desktop_muted,
             active_remote_sources: self.active_remote_sources.clone(),
             active_voice_sources: self.active_voice_sources.clone(),
+            remote_voice_levels: self.remote_voice_levels.clone(),
             active_desktop_sources: self.active_desktop_sources.clone(),
             capture_cpu_us: self.last_capture_cpu_us,
             render_cpu_us: self.last_render_cpu_us,

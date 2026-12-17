@@ -439,6 +439,9 @@ pub struct EngineTelemetry {
     pub active_remote_sources: Vec<SourceKey>,
     /// Active remote voice (`StreamKind::Voice`) sources for participant speaking indicators.
     pub active_voice_sources: Vec<SourceKey>,
+    /// Filtered post-gain RMS loudness in dBFS for audible remote voice (`StreamKind::Voice`)
+    /// sources, matching heard participant volume (muted or silent sources are omitted).
+    pub remote_voice_levels: Vec<(SourceKey, f32)>,
     /// Active remote desktop audio (`StreamKind::Desktop`) sources for screen/audio indicators.
     pub active_desktop_sources: Vec<SourceKey>,
     /// Most recent capture worker block execution duration in microseconds.
