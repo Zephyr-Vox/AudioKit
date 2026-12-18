@@ -73,16 +73,15 @@ pub enum AiNoiseSuppressionMode {
     DeepFilterNet,
 }
 
-/// Voice capture enhancement settings mapped onto Sonora APM and optional neural denoisers.
+/// Voice capture enhancement settings mapped onto Sonora APM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceDspSettings {
     /// Enables acoustic echo cancellation using the actual-consumed playback reference.
     pub aec_enabled: bool,
-    /// Traditional background noise suppression aggressiveness (automatically forced to `Off`
-    /// whenever [`Self::ai_noise_suppression`] is active to prevent double-suppression artifacts).
+    /// Traditional background noise suppression aggressiveness.
     pub noise_suppression: NoiseSuppressionMode,
-    /// Optional neural/AI noise suppression backend (mutually exclusive with traditional NS).
+    /// Reserved neural/AI noise suppression backend selection (currently inactive).
     pub ai_noise_suppression: AiNoiseSuppressionMode,
     /// Enables high-pass filter for low-frequency rumble and DC removal.
     pub high_pass_filter: bool,
@@ -106,15 +105,19 @@ impl Default for VoiceDspSettings {
 }
 
 impl VoiceDspSettings {
-    /// Returns the effective Sonora noise suppression mode after enforcing mutual exclusion with
-    /// [`Self::ai_noise_suppression`].
+    /// Returns the effective Sonora noise suppression mode.
+    ///
+    /// Neural noise suppression backends are currently disabled, so this returns
+    /// [`Self::noise_suppression`] directly.
     pub const fn effective_sonora_noise_suppression(self) -> NoiseSuppressionMode {
-        match self.ai_noise_suppression {
-            AiNoiseSuppressionMode::Off => self.noise_suppression,
-            AiNoiseSuppressionMode::Rnnoise | AiNoiseSuppressionMode::DeepFilterNet => {
-                NoiseSuppressionMode::Off
-            }
-        }
+        // Neural noise suppression backends are temporarily disabled.
+        // match self.ai_noise_suppression {
+        //     AiNoiseSuppressionMode::Off => self.noise_suppression,
+        //     AiNoiseSuppressionMode::Rnnoise | AiNoiseSuppressionMode::DeepFilterNet => {
+        //         NoiseSuppressionMode::Off
+        //     }
+        // }
+        self.noise_suppression
     }
 
     /// Converts into [`AudioProcessingOptions`] for `SonoraProcessor`.
@@ -127,7 +130,7 @@ impl VoiceDspSettings {
         }
     }
 
-    /// Returns `true` when all Sonora APM stages are inactive (even if a neural denoiser is on).
+    /// Returns `true` when all Sonora APM stages are inactive.
     pub const fn sonora_is_bypass(self) -> bool {
         !self.aec_enabled
             && !self.high_pass_filter
@@ -140,7 +143,9 @@ impl VoiceDspSettings {
 
     /// Returns `true` when all enhancement stages are disabled and voice capture can bypass DSP.
     pub const fn is_bypass(self) -> bool {
-        self.sonora_is_bypass() && matches!(self.ai_noise_suppression, AiNoiseSuppressionMode::Off)
+        // Neural noise suppression backends are temporarily disabled.
+        // self.sonora_is_bypass() && matches!(self.ai_noise_suppression, AiNoiseSuppressionMode::Off)
+        self.sonora_is_bypass()
     }
 }
 

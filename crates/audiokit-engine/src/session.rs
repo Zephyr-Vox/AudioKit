@@ -1,12 +1,12 @@
 //! Deterministic, single-worker duplex voice, desktop loopback, AEC reference, and cue session.
 
 use crate::config::{
-    AiNoiseSuppressionMode, EngineAudioSettings, EngineError, EngineLifecycleState,
-    EngineTelemetry, InboundPacket, InputMode, OutboundPacket, SoundCuePcm,
+    EngineAudioSettings, EngineError, EngineLifecycleState, EngineTelemetry, InboundPacket,
+    InputMode, OutboundPacket, SoundCuePcm,
 };
 use crate::cue::CueMixer;
 use audiokit::activity::{ActivityConfig, ActivityDetector};
-use audiokit::backend::{AudioEncoder, VoiceProcessingStats, VoiceProcessor};
+use audiokit::backend::{AudioEncoder, VoiceProcessor};
 use audiokit::channel::map_channels_into;
 use audiokit::graph::capture::{CaptureGraph, CaptureGraphConfig, CaptureGraphStats};
 use audiokit::graph::capture_pcm::{CapturePcmConfig, CapturePcmGraph};
@@ -18,12 +18,16 @@ use audiokit::mix::{MAX_SOURCE_VOLUME, MixConfig, SourceGainSmoother};
 use audiokit::resample::ResamplerConfig;
 use audiokit::stream_resample::ContinuousResampler;
 use audiokit::{
-    AudioError, AudioFormat, AudioResult, ChannelLayout, SampleFrames, SourceId, SourceKey,
-    StreamEpoch, StreamId, StreamKind,
+    AudioError, AudioFormat, AudioResult, ChannelLayout, SourceId, SourceKey, StreamEpoch,
+    StreamId, StreamKind,
 };
 use audiokit_codec_opus::{OpusDecoder, OpusEncoder, OpusProfile};
-use audiokit_processing_deepfilter::DeepFilterProcessor;
-use audiokit_processing_rnnoise::RnnoiseProcessor;
+// Neural noise suppression backends are temporarily disabled and unreferenced.
+// use crate::config::AiNoiseSuppressionMode;
+// use audiokit::SampleFrames;
+// use audiokit::backend::VoiceProcessingStats;
+// use audiokit_processing_deepfilter::DeepFilterProcessor;
+// use audiokit_processing_rnnoise::RnnoiseProcessor;
 use audiokit_processing_sonora::{SonoraProcessor, SonoraSpeechVad};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
@@ -1159,56 +1163,56 @@ fn vad_params_changed(prev: InputMode, next: InputMode) -> bool {
     }
 }
 
-/// Serializes Sonora APM (HPF / AEC3 / AGC2) ahead of a post-AEC neural noise suppressor so
-/// echo cancellation always observes a linear microphone path.
-struct ChainedVoiceProcessor {
-    sonora: SonoraProcessor,
-    denoiser: Box<dyn VoiceProcessor>,
-}
-
-impl VoiceProcessor for ChainedVoiceProcessor {
-    fn capture_format(&self) -> AudioFormat {
-        self.sonora.capture_format()
-    }
-
-    fn render_format(&self) -> AudioFormat {
-        self.sonora.render_format()
-    }
-
-    fn process_capture(&mut self, pcm: &mut [f32]) -> AudioResult<()> {
-        self.sonora.process_capture(pcm)?;
-        for sample in pcm.iter_mut() {
-            *sample = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-        }
-        self.denoiser.process_capture(pcm)
-    }
-
-    fn analyze_render(&mut self, pcm: &[f32]) -> AudioResult<()> {
-        self.sonora.analyze_render(pcm)
-    }
-
-    fn set_delay_ms(&mut self, delay_ms: u32) -> AudioResult<()> {
-        self.sonora.set_delay_ms(delay_ms)
-    }
-
-    fn statistics(&self) -> VoiceProcessingStats {
-        self.sonora.statistics()
-    }
-
-    fn algorithmic_delay(&self) -> Option<SampleFrames> {
-        match (
-            self.sonora.algorithmic_delay(),
-            self.denoiser.algorithmic_delay(),
-        ) {
-            (Some(a), Some(b)) => Some(SampleFrames::new(a.get().saturating_add(b.get()))),
-            _ => None,
-        }
-    }
-}
+// Disabled: neural noise suppression backends are inactive.
+//
+// struct ChainedVoiceProcessor {
+//     sonora: SonoraProcessor,
+//     denoiser: Box<dyn VoiceProcessor>,
+// }
+//
+// impl VoiceProcessor for ChainedVoiceProcessor {
+//     fn capture_format(&self) -> AudioFormat {
+//         self.sonora.capture_format()
+//     }
+//
+//     fn render_format(&self) -> AudioFormat {
+//         self.sonora.render_format()
+//     }
+//
+//     fn process_capture(&mut self, pcm: &mut [f32]) -> AudioResult<()> {
+//         self.sonora.process_capture(pcm)?;
+//         for sample in pcm.iter_mut() {
+//             *sample = if sample.is_finite() {
+//                 sample.clamp(-1.0, 1.0)
+//             } else {
+//                 0.0
+//             };
+//         }
+//         self.denoiser.process_capture(pcm)
+//     }
+//
+//     fn analyze_render(&mut self, pcm: &[f32]) -> AudioResult<()> {
+//         self.sonora.analyze_render(pcm)
+//     }
+//
+//     fn set_delay_ms(&mut self, delay_ms: u32) -> AudioResult<()> {
+//         self.sonora.set_delay_ms(delay_ms)
+//     }
+//
+//     fn statistics(&self) -> VoiceProcessingStats {
+//         self.sonora.statistics()
+//     }
+//
+//     fn algorithmic_delay(&self) -> Option<SampleFrames> {
+//         match (
+//             self.sonora.algorithmic_delay(),
+//             self.denoiser.algorithmic_delay(),
+//         ) {
+//             (Some(a), Some(b)) => Some(SampleFrames::new(a.get().saturating_add(b.get()))),
+//             _ => None,
+//         }
+//     }
+// }
 
 fn build_mic_frontend(
     input_format: AudioFormat,
@@ -1229,25 +1233,27 @@ fn build_mic_frontend(
                 settings.dsp.to_sonora_options(),
             )?)
         };
-        let denoiser: Option<Box<dyn VoiceProcessor>> = match settings.dsp.ai_noise_suppression {
-            AiNoiseSuppressionMode::Off => None,
-            AiNoiseSuppressionMode::Rnnoise => Some(Box::new(RnnoiseProcessor::new(
-                codec_format,
-                aec_reference_format,
-            )?)),
-            AiNoiseSuppressionMode::DeepFilterNet => Some(Box::new(DeepFilterProcessor::new(
-                codec_format,
-                aec_reference_format,
-            )?)),
-        };
-        match (sonora, denoiser) {
-            (Some(sonora), Some(denoiser)) => {
-                Some(Box::new(ChainedVoiceProcessor { sonora, denoiser }))
-            }
-            (Some(sonora), None) => Some(Box::new(sonora)),
-            (None, Some(denoiser)) => Some(denoiser),
-            (None, None) => None,
-        }
+        // Neural noise suppression backends are temporarily disabled and unreferenced.
+        // let denoiser: Option<Box<dyn VoiceProcessor>> = match settings.dsp.ai_noise_suppression {
+        //     AiNoiseSuppressionMode::Off => None,
+        //     AiNoiseSuppressionMode::Rnnoise => Some(Box::new(RnnoiseProcessor::new(
+        //         codec_format,
+        //         aec_reference_format,
+        //     )?)),
+        //     AiNoiseSuppressionMode::DeepFilterNet => Some(Box::new(DeepFilterProcessor::new(
+        //         codec_format,
+        //         aec_reference_format,
+        //     )?)),
+        // };
+        // match (sonora, denoiser) {
+        //     (Some(sonora), Some(denoiser)) => {
+        //         Some(Box::new(ChainedVoiceProcessor { sonora, denoiser }))
+        //     }
+        //     (Some(sonora), None) => Some(Box::new(sonora)),
+        //     (None, Some(denoiser)) => Some(denoiser),
+        //     (None, None) => None,
+        // }
+        sonora.map(|processor| Box::new(processor) as Box<dyn VoiceProcessor>)
     };
     Ok(CapturePcmGraph::new(
         CapturePcmConfig {

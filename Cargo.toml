@@ -2,12 +2,17 @@
 members = [
     "crates/audiokit",
     "crates/audiokit-processing-sonora",
-    "crates/audiokit-processing-rnnoise",
-    "crates/audiokit-processing-deepfilter",
+    # Disabled while neural noise suppression backends are removed from active builds.
+    # "crates/audiokit-processing-rnnoise",
+    # "crates/audiokit-processing-deepfilter",
     "crates/audiokit-codec-opus",
     "crates/audiokit-platform",
     "crates/audiokit-engine",
     "crates/audiokit-qa",
+]
+exclude = [
+    "crates/audiokit-processing-rnnoise",
+    "crates/audiokit-processing-deepfilter",
 ]
 resolver = "3"
 
@@ -24,9 +29,10 @@ thiserror = "2.0.21"
 sonora = "0.3.0"
 sonora-agc2 = "0.3.0"
 sonora-simd = "0.3.0"
-nnnoiseless = { version = "0.5.2", default-features = false }
-deep-filter-rt = "0.2.0"
-ndarray = "0.17"
+# Neural noise suppression model and inference engine crates are temporarily unreferenced.
+# nnnoiseless = { version = "0.5.2", default-features = false }
+# deep-filter-rt = "0.2.0"
+# ndarray = "0.17"
 opus = "0.4.0"
 rubato = "5.1.1"
 audioadapter-buffers = "5.2.0"

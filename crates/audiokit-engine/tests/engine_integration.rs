@@ -1859,51 +1859,140 @@ fn reopen_device_command_recovers_listen_only_and_standby_cue_recovers_failed_pl
     engine.stop();
 }
 
+// Neural noise suppression backends are temporarily disabled and unreferenced.
+// #[test]
+// fn ai_noise_suppression_modes_enforce_mutual_exclusion_and_hot_switch() {
+//     use audiokit_engine::AiNoiseSuppressionMode;
+//
+//     // 1. Engine-level mutual exclusion guard: enabling AI NS forces Sonora NS Off even if a raw
+//     //    caller sets both simultaneously.
+//     let conflicted = VoiceDspSettings {
+//         aec_enabled: true,
+//         noise_suppression: NoiseSuppressionMode::VeryHigh,
+//         ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+//         high_pass_filter: true,
+//         agc_enabled: false,
+//         adaptive_gain: false,
+//     };
+//     assert_eq!(
+//         conflicted.effective_sonora_noise_suppression(),
+//         NoiseSuppressionMode::Off
+//     );
+//     assert_eq!(
+//         conflicted.to_sonora_options().noise_suppression,
+//         NoiseSuppressionMode::Off
+//     );
+//     assert!(!conflicted.sonora_is_bypass());
+//     assert!(!conflicted.is_bypass());
+//
+//     // Standalone AI denoiser (all Sonora stages off) bypasses Sonora while keeping DSP active.
+//     let rnnoise_only = VoiceDspSettings {
+//         aec_enabled: false,
+//         noise_suppression: NoiseSuppressionMode::High,
+//         ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+//         high_pass_filter: false,
+//         agc_enabled: false,
+//         adaptive_gain: false,
+//     };
+//     assert!(rnnoise_only.sonora_is_bypass());
+//     assert!(!rnnoise_only.is_bypass());
+//
+//     // 2. Live VoiceSessionCore processing across standalone RNNoise -> chained RNNoise + AEC ->
+//     //    chained DeepFilterNet3 + AEC -> Off hot-switch.
+//     let mut settings = EngineAudioSettings {
+//         input_mode: InputMode::AlwaysOn,
+//         dsp: rnnoise_only,
+//         ..EngineAudioSettings::default()
+//     };
+//     let mut session = VoiceSessionCore::new(mono_48k(), stereo_48k(), settings.clone()).unwrap();
+//     let tone = sine(48_000, 1, 480, 440.0, 0.30);
+//     let mut pkts = Vec::new();
+//     for _ in 0..8 {
+//         session
+//             .process_mic_capture(&tone, |p| pkts.push(p))
+//             .unwrap();
+//     }
+//     assert!(
+//         pkts.len() >= 3,
+//         "standalone RNNoise capture should emit encoded Opus packets"
+//     );
+//
+//     // Switch to chained Sonora (AEC+HPF+AGC) + RNNoise and verify AEC render path works.
+//     settings.dsp = VoiceDspSettings {
+//         aec_enabled: true,
+//         noise_suppression: NoiseSuppressionMode::High,
+//         ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+//         high_pass_filter: true,
+//         agc_enabled: true,
+//         adaptive_gain: true,
+//     };
+//     let outcome = session.update_settings(settings.clone()).unwrap();
+//     assert!(outcome.rebuilt_mic_capture);
+//     let ref_block = sine(48_000, 2, 480, 300.0, 0.20);
+//     session.feed_playback_reference(&ref_block, 20).unwrap();
+//     let before = pkts.len();
+//     for _ in 0..6 {
+//         session
+//             .process_mic_capture(&tone, |p| pkts.push(p))
+//             .unwrap();
+//     }
+//     assert!(pkts.len() > before);
+//
+//     // Hot-switch to DeepFilterNet3 chained with Sonora AEC.
+//     settings.dsp.ai_noise_suppression = AiNoiseSuppressionMode::DeepFilterNet;
+//     let outcome = session.update_settings(settings.clone()).unwrap();
+//     assert!(outcome.rebuilt_mic_capture);
+//     session.feed_playback_reference(&ref_block, 20).unwrap();
+//     let before = pkts.len();
+//     for _ in 0..6 {
+//         session
+//             .process_mic_capture(&tone, |p| pkts.push(p))
+//             .unwrap();
+//     }
+//     assert!(pkts.len() > before);
+//
+//     // Hot-switch back to Off (traditional Sonora NS resumes cleanly).
+//     settings.dsp.ai_noise_suppression = AiNoiseSuppressionMode::Off;
+//     settings.dsp.noise_suppression = NoiseSuppressionMode::Moderate;
+//     let outcome = session.update_settings(settings).unwrap();
+//     assert!(outcome.rebuilt_mic_capture);
+//     let before = pkts.len();
+//     for _ in 0..6 {
+//         session
+//             .process_mic_capture(&tone, |p| pkts.push(p))
+//             .unwrap();
+//     }
+//     assert!(pkts.len() > before);
+// }
+
 #[test]
-fn ai_noise_suppression_modes_enforce_mutual_exclusion_and_hot_switch() {
+fn ai_noise_suppression_field_is_ignored_while_neural_backends_are_disabled() {
     use audiokit_engine::AiNoiseSuppressionMode;
 
-    // 1. Engine-level mutual exclusion guard: enabling AI NS forces Sonora NS Off even if a raw
-    //    caller sets both simultaneously.
-    let conflicted = VoiceDspSettings {
+    let dsp = VoiceDspSettings {
         aec_enabled: true,
-        noise_suppression: NoiseSuppressionMode::VeryHigh,
-        ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
+        noise_suppression: NoiseSuppressionMode::High,
+        ai_noise_suppression: AiNoiseSuppressionMode::DeepFilterNet,
         high_pass_filter: true,
         agc_enabled: false,
         adaptive_gain: false,
     };
     assert_eq!(
-        conflicted.effective_sonora_noise_suppression(),
-        NoiseSuppressionMode::Off
+        dsp.effective_sonora_noise_suppression(),
+        NoiseSuppressionMode::High
     );
     assert_eq!(
-        conflicted.to_sonora_options().noise_suppression,
-        NoiseSuppressionMode::Off
+        dsp.to_sonora_options().noise_suppression,
+        NoiseSuppressionMode::High
     );
-    assert!(!conflicted.sonora_is_bypass());
-    assert!(!conflicted.is_bypass());
+    assert!(!dsp.is_bypass());
 
-    // Standalone AI denoiser (all Sonora stages off) bypasses Sonora while keeping DSP active.
-    let rnnoise_only = VoiceDspSettings {
-        aec_enabled: false,
-        noise_suppression: NoiseSuppressionMode::High,
-        ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
-        high_pass_filter: false,
-        agc_enabled: false,
-        adaptive_gain: false,
-    };
-    assert!(rnnoise_only.sonora_is_bypass());
-    assert!(!rnnoise_only.is_bypass());
-
-    // 2. Live VoiceSessionCore processing across standalone RNNoise -> chained RNNoise + AEC ->
-    //    chained DeepFilterNet3 + AEC -> Off hot-switch.
-    let mut settings = EngineAudioSettings {
+    let settings = EngineAudioSettings {
         input_mode: InputMode::AlwaysOn,
-        dsp: rnnoise_only,
+        dsp,
         ..EngineAudioSettings::default()
     };
-    let mut session = VoiceSessionCore::new(mono_48k(), stereo_48k(), settings.clone()).unwrap();
+    let mut session = VoiceSessionCore::new(mono_48k(), stereo_48k(), settings).unwrap();
     let tone = sine(48_000, 1, 480, 440.0, 0.30);
     let mut pkts = Vec::new();
     for _ in 0..8 {
@@ -1911,57 +2000,7 @@ fn ai_noise_suppression_modes_enforce_mutual_exclusion_and_hot_switch() {
             .process_mic_capture(&tone, |p| pkts.push(p))
             .unwrap();
     }
-    assert!(
-        pkts.len() >= 3,
-        "standalone RNNoise capture should emit encoded Opus packets"
-    );
-
-    // Switch to chained Sonora (AEC+HPF+AGC) + RNNoise and verify AEC render path works.
-    settings.dsp = VoiceDspSettings {
-        aec_enabled: true,
-        noise_suppression: NoiseSuppressionMode::High,
-        ai_noise_suppression: AiNoiseSuppressionMode::Rnnoise,
-        high_pass_filter: true,
-        agc_enabled: true,
-        adaptive_gain: true,
-    };
-    let outcome = session.update_settings(settings.clone()).unwrap();
-    assert!(outcome.rebuilt_mic_capture);
-    let ref_block = sine(48_000, 2, 480, 300.0, 0.20);
-    session.feed_playback_reference(&ref_block, 20).unwrap();
-    let before = pkts.len();
-    for _ in 0..6 {
-        session
-            .process_mic_capture(&tone, |p| pkts.push(p))
-            .unwrap();
-    }
-    assert!(pkts.len() > before);
-
-    // Hot-switch to DeepFilterNet3 chained with Sonora AEC.
-    settings.dsp.ai_noise_suppression = AiNoiseSuppressionMode::DeepFilterNet;
-    let outcome = session.update_settings(settings.clone()).unwrap();
-    assert!(outcome.rebuilt_mic_capture);
-    session.feed_playback_reference(&ref_block, 20).unwrap();
-    let before = pkts.len();
-    for _ in 0..6 {
-        session
-            .process_mic_capture(&tone, |p| pkts.push(p))
-            .unwrap();
-    }
-    assert!(pkts.len() > before);
-
-    // Hot-switch back to Off (traditional Sonora NS resumes cleanly).
-    settings.dsp.ai_noise_suppression = AiNoiseSuppressionMode::Off;
-    settings.dsp.noise_suppression = NoiseSuppressionMode::Moderate;
-    let outcome = session.update_settings(settings).unwrap();
-    assert!(outcome.rebuilt_mic_capture);
-    let before = pkts.len();
-    for _ in 0..6 {
-        session
-            .process_mic_capture(&tone, |p| pkts.push(p))
-            .unwrap();
-    }
-    assert!(pkts.len() > before);
+    assert!(pkts.len() >= 3);
 }
 
 #[test]
